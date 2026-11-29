@@ -286,6 +286,7 @@ by annotation; the hook records what it sees in a ConfigMap in `kasten-io`:
 | Same, the hook exits 1 | Kasten runs the hook **3 times** (about 30 s apart), then the `RestoreAction` fails. PVC (same UID), data and replicas are unchanged. The hook output is in `status.error`. |
 | Restore after the Deployment and its PVC were deleted | `restorePrehook` is **not called** and nothing fails. `restorePosthook` runs as usual. |
 | Restore into a new namespace | `restorePrehook` is **not called**. `restorePosthook` runs with `.Object` in the **target** namespace. |
+| Bound to a custom resource (CNPG `Cluster`, BlueprintBinding, EKS 1.33), and the hook **deletes that CR** | Works. The hook deletes the CR and waits until the operator has removed its pods and PVCs (11 s). Kasten then restores the CR and the PVC from the restore point, and runs `restorePosthook`. See [cnpg-example](cnpg-example/). |
 
 What follows from this, and from the
 [action names reference](https://docs.kasten.io/latest/kanister/reference/action-names#restoreprehook-caveats)
