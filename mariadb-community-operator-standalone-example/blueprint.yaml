@@ -71,6 +71,66 @@ actions:
               mariadb -uroot -p"${MARIADB_ROOT_PASSWORD}" -e "UNLOCK TABLES;" 2>/dev/null || true
               echo "Unquiesce complete"
 
+  restorePrehook:
+    # Called by Kasten (9.0.10+) BEFORE it changes anything in the target namespace,
+    # and only when the bound MariaDB CR exists there (in-place restore). Not called
+    # after the CR or the namespace was deleted, nor for a restore into a new namespace.
+    #
+    # Deletes the MariaDB CR so the operator stops reconciling the StatefulSet.
+    # Otherwise the operator recreates the PVC as soon as Kasten deletes it, and the
+    # restore times out. Then, once the CR is gone, deletes the StatefulSet <name>.
+    # An operator-created StatefulSet is garbage-collected with the CR, but a StatefulSet
+    # restored by Kasten has no owner reference (seen on Kasten 9.0.11) and would stay,
+    # with its pod still using the PVC. The PVC has no owner and is kept; Kasten replaces
+    # it, then restores the StatefulSet and the CR from the restore point.
+    #
+    # Idempotent: --ignore-not-found everywhere, and the wait loop passes at once if
+    # everything is already gone. Fails (exit 1) if the CR, StatefulSet or pod is still
+    # there after TIMEOUT seconds; Kasten then stops the restore before it changes the
+    # data (but the CR may already be deleted: Kasten does not undo a hook).
+    phases:
+      - func: KubeTask
+        name: deleteMariaDBCR
+        args:
+          namespace: kasten-io
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
+          command:
+            - bash
+            - -c
+            - |
+              set -euo pipefail
+              NS="{{ .Object.metadata.namespace }}"
+              NAME="{{ .Object.metadata.name }}"
+              TIMEOUT=300
+              echo "restorePrehook: deleting MariaDB ${NS}/${NAME} before the restore"
+              kubectl delete mariadb "${NAME}" -n "${NS}" --ignore-not-found=true --wait=false
+              start=$(date +%s)
+              while true; do
+                # An API error makes kubectl exit non-zero and fails the hook (set -e),
+                # so it is never mistaken for "deleted".
+                left="$(kubectl get mariadb/"${NAME}" statefulset/"${NAME}" pod/"${NAME}-0" \
+                  -n "${NS}" -o name --ignore-not-found | tr '\n' ' ')"
+                elapsed=$(( $(date +%s) - start ))
+                # Delete the StatefulSet only after the CR is gone, otherwise the
+                # operator recreates it.
+                case " ${left}" in
+                  *" mariadb."*) ;;
+                  *" statefulset.apps/${NAME} "*)
+                    kubectl delete statefulset "${NAME}" -n "${NS}" --ignore-not-found=true --wait=false ;;
+                esac
+                if [ -z "${left// /}" ]; then
+                  echo "restorePrehook: MariaDB CR, StatefulSet and pod deleted after ${elapsed}s"
+                  break
+                fi
+                if [ "${elapsed}" -ge "${TIMEOUT}" ]; then
+                  echo "restorePrehook: ERROR still present after ${TIMEOUT}s: ${left}"
+                  exit 1
+                fi
+                sleep 3
+              done
+              # Short grace period so the PVC is released by the node before Kasten replaces it
+              sleep 5
+
   restorePosthook:
     # Called by Kasten AFTER PVC restore and application manifests are back.
     # Phase 1 (WaitV2): wait for the MariaDB operator to reconcile the CR to Ready.
@@ -84,7 +144,7 @@ actions:
             anyOf:
               - condition: '{{ range .status.conditions }}{{ if and (eq .type "Ready") (eq .status "True") }}true{{ end }}{{ end }}'
                 objectReference:
-                  apiVersion: v1
+                  apiVersion: v1alpha1
                   group: k8s.mariadb.com
                   name: "{{ .Object.metadata.name }}"
                   namespace: "{{ .Object.metadata.namespace }}"

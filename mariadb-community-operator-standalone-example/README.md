@@ -4,10 +4,18 @@
 
 | Component | Version |
 |---|---|
-| Kubernetes | 1.32 (EKS) |
-| Kasten | 8.5.2 |
-| mariadb-operator (Helm chart) | 25.10.4 |
+| Kubernetes | 1.33 (EKS) |
+| Kasten | 9.0.11 |
+| mariadb-operator (Helm charts `mariadb-operator-crds` and `mariadb-operator`) | 25.10.4 |
 | MariaDB | 11.8.5 |
+| Storage class | `ebs-sc` (EBS CSI, gp3), VolumeSnapshotClass `ebs-vsc` |
+| Tools image | `ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11` |
+
+> **`restorePrehook` needs Kasten 9.0.10 or later.** Check your version with `helm ls -n kasten-io`
+> (or the operator CSV on OpenShift). An older Kasten ignores this action: the backup still
+> works, but you must run the [manual steps](#before-a-restore-on-kasten-older-than-9010) before
+> every in-place restore. The blueprint was first developed on Kasten 8.5.2 (Kubernetes 1.32);
+> the version above is the last full test.
 
 ## Scope
 
@@ -42,7 +50,9 @@ Advantages:
 - **Incremental**: Kasten snapshots the PVC delta between backups — backup time stays constant
   as the database grows.
 - **No extra PVC**: No dump pod or temporary storage needed.
-- **Simple restore**: Kasten restores the PVC; MariaDB starts up cleanly from the snapshot.
+- **Simple restore**: on an in-place restore, a `restorePrehook` deletes the MariaDB CR so the
+  operator stops (see [Before a restore](#before-a-restore-what-restoreprehook-does)).
+  Kasten restores the PVC; MariaDB starts up cleanly from the snapshot.
   The `FLUSH TABLES WITH READ LOCK` lock is a session-level in-memory state — it does not
   persist on disk. InnoDB sees a clean checkpoint and starts normally without any unlock step.
   A `restorePosthook` waits for the operator to reconcile the CR to `Ready` and then
@@ -70,35 +80,84 @@ The blueprint is bound to the **MariaDB custom resource** via a BlueprintBinding
 |--------|-------------|
 | `backupPrehook` | `FLUSH TABLES WITH READ LOCK; FLUSH LOGS;` — quiesces MariaDB |
 | `backupPosthook` | `UNLOCK TABLES;` — unquiesces after Kasten PVC snapshot is ready |
+| `restorePrehook` | Kasten 9.0.10+, in-place restore only. Deletes the bound MariaDB CR, then (once the CR is gone) the StatefulSet `<name>`, and waits (up to 300 s) until the CR, the StatefulSet and the pod `<name>-0` are gone, so the operator does not recreate the PVC while Kasten replaces it. Fails if they are still there after 300 s. Runs in a `KubeTask` in `kasten-io` with the `kasten-tools` image |
 | `restorePosthook` | WaitV2 until the MariaDB CR reaches `Ready=True`; then runs `SELECT 1` inside the pod to confirm the database accepts connections |
 
-## Manual pre-restore preparation
+## Before a restore: what `restorePrehook` does
 
-> **Warning**: The steps below **must be run manually before triggering a Kasten restore** for
-> this namespace. Failing to do so will leave the MariaDB operator running while Kasten tries to
-> replace the PVC. The operator will immediately recreate the PVC after Kasten deletes it,
-> causing the restore to time out.
+The operator and Kasten both act on the PVC `storage-<name>-0`. If the operator keeps running
+during an in-place restore, it recreates the PVC as soon as Kasten deletes it, and the restore
+times out. So the MariaDB CR must be deleted before Kasten replaces the PVC.
 
-Replace `mariadb-test` and `mariadb` with your actual namespace and MariaDB CR name:
+On Kasten 9.0.10 and later, the `restorePrehook` action does this. **You do not run anything by
+hand before a restore.** Kasten calls the action before it changes anything in the namespace,
+once for each bound MariaDB CR, and only if that CR exists in the target namespace:
+
+1. It deletes the MariaDB CR (`kubectl delete --ignore-not-found`, so a retry is safe).
+2. When the CR is gone, it deletes the StatefulSet `<name>`, and Kubernetes deletes the pod.
+   The PVC has no owner, so it stays.
+3. The action waits until the CR, the StatefulSet and the pod `<name>-0` are all gone (up to
+   300 s), then waits 5 s more.
+4. Kasten replaces the PVC from the restore point, then restores the StatefulSet and the
+   MariaDB CR. The operator takes the restored CR back and starts the pod on the restored PVC.
+
+If the objects are still there after 300 s, the action exits with an error
+(`restorePrehook: ERROR still present after 300s: ...` in the `kanister-svc` log). Kasten retries
+a failed `restorePrehook` (3 attempts in total), then the `RestoreAction` fails. The data is not
+changed in that case, but **the MariaDB CR may already be deleted**: Kasten does not undo a
+hook. To get the database back, re-apply the CR (`kubectl apply -f operator/mariadb.yaml`) or
+fix the cause and run the restore again.
+
+Why step 2 deletes the StatefulSet itself: a StatefulSet created by the operator has an owner
+reference to the CR, so Kubernetes deletes it with the CR. But a StatefulSet that **Kasten
+restored** has no owner reference, and the operator does not add one when it takes the restored
+CR back (seen on Kasten 9.0.11 with operator 25.10.4). So after one Kasten restore, deleting the
+CR alone leaves the StatefulSet and its pod running on the PVC, and a hook that only deleted
+the CR waited 300 s and failed (this happened during the tests). Deleting the StatefulSet only after the CR is gone matters: while the CR exists, the
+operator recreates a deleted StatefulSet.
+
+When the MariaDB CR does not exist (the namespace is lost, you restore into a new namespace, or
+you deleted the CR yourself), Kasten does not call `restorePrehook`, and the restore does not
+fail because of it. After a namespace loss or into a new namespace there is nothing to stop. If
+you delete the CR yourself, delete the StatefulSet too and wait for the pod to go (the commands
+in the next section): otherwise a StatefulSet left by an earlier restore keeps the PVC in use.
+
+### Before a restore on Kasten older than 9.0.10
+
+Only on Kasten before 9.0.10 (the `restorePrehook` action is ignored there). Run these commands
+before you trigger the restore. Replace `mariadb-test` and `mariadb` with your namespace and
+MariaDB CR name:
 
 ```bash
-# Delete the MariaDB CR so the operator stops reconciling the StatefulSet.
-# Kasten will restore the CR manifest; the operator will then recreate the
-# StatefulSet against the restored PVC.
 kubectl delete mariadb mariadb -n mariadb-test --ignore-not-found=true
-
-# Wait for the StatefulSet and pod to be fully deleted before triggering restore
+kubectl wait mariadb/mariadb -n mariadb-test --for=delete --timeout=120s 2>/dev/null || true
+# After a previous Kasten restore the StatefulSet has no owner and is not deleted with the CR
+kubectl delete statefulset mariadb -n mariadb-test --ignore-not-found=true
 kubectl wait statefulset/mariadb -n mariadb-test --for=delete --timeout=120s 2>/dev/null || true
 kubectl wait pod/mariadb-0 -n mariadb-test --for=delete --timeout=120s 2>/dev/null || true
-
-# Small grace period for PVC finalizer release
 sleep 5
-echo "Ready — trigger the Kasten restore now."
 ```
 
-Once these commands complete, trigger the Kasten restore. After the restore point is applied,
-Kasten restores the MariaDB CR manifest and the operator recreates the StatefulSet against
-the restored PVC automatically.
+## Test results (Kasten 9.0.11, EKS 1.33)
+
+All runs through a Kasten `RunAction` / `RestoreAction` on the same restore point, profile
+`s3-rph` (S3 location profile), local snapshot (no export).
+
+| Test | Result |
+|---|---|
+| Backup | `Complete` in 1 min 41 s. `backupPrehook` log: `Lock acquired (PID=229)`; `backupPosthook` log: `Lock process 229 killed`, `Unquiesce complete` |
+| In-place restore, CR present, StatefulSet created by the operator (first restore) | `restorePrehook` ran first: `deleting MariaDB mariadb-test/mariadb before the restore`, then `MariaDB CR, StatefulSet and pod deleted after 4s` (the StatefulSet was garbage-collected with the CR). PVC replaced. The `restorePosthook` then timed out (wrong `apiVersion` in its WaitV2, fixed since; see below) and this restore was cancelled, with the data already restored |
+| In-place restore, CR present, StatefulSet restored by Kasten, hook deleting only the CR | `restorePrehook` failed after 300 s: `ERROR still present after 300s: statefulset.apps/mariadb pod/mariadb-0`. Data not changed, CR deleted. Restore cancelled. This is why the hook now deletes the StatefulSet |
+| In-place restore, CR present, StatefulSet restored by Kasten (current blueprint) | **`Complete` in 1 min 38 s, no manual step.** `restorePrehook`: `mariadb "mariadb" deleted`, `statefulset.apps "mariadb" deleted`, `MariaDB CR, StatefulSet and pod deleted after 3s` (phase done 12 s after the restore started). `restorePosthook`: both phases completed. 3 rows back |
+| Restore after deleting the CR and the StatefulSet by hand | `restorePrehook` **not called**, no error. `Complete` in 1 min 01 s, `restorePosthook` completed, table (dropped before the restore) back with 3 rows |
+
+> **Fixed during this test:** the `restorePosthook` WaitV2 used `apiVersion: v1` for the
+> MariaDB CR, but the CRD serves only `v1alpha1`. The wait never saw the CR and failed after
+> 300 s although the CR was `Ready=True`. It now uses `v1alpha1`.
+
+Not tested: a restore after deleting the namespace, a restore into a new namespace, an export
+and a restore from the exported restore point, and Kasten versions before 9.0.10 (where the
+manual steps above apply).
 
 ---
 
@@ -107,15 +166,16 @@ the restored PVC automatically.
 - mariadb-operator installed in the cluster (Helm chart `mariadb-operator/mariadb-operator`)
 - A Kubernetes Secret holding the MariaDB root password (created by the operator by default)
 - The blueprint and BlueprintBinding deployed in the `kasten-io` namespace
-- Custom image `ghcr.io/kastenhq/blueprint-ai/kasten-tools:<kasten-version>` for `KubeTask` phases that need
-  `kubectl` (the standard `gcr.io/kasten-images/kanister-tools` image does not include it).
+- Custom image `ghcr.io/kastenhq/blueprint-ai/kasten-tools:<kasten-version>` for the `restorePrehook`
+  `KubeTask`, which needs `kubectl` (the standard `gcr.io/kasten-images/kanister-tools` image does
+  not include it).
   Dockerfile: [`../images/kasten-tools/Dockerfile`](../images/kasten-tools/Dockerfile)
 
 ## Custom images
 
 | Image | Base | Added | Dockerfile |
 |-------|------|-------|------------|
-| `ghcr.io/kastenhq/blueprint-ai/kasten-tools:8.5.2` | `gcr.io/kasten-images/kanister-tools:8.5.2` | `kubectl` v1.32.0 | [`../images/kasten-tools/Dockerfile`](../images/kasten-tools/Dockerfile) |
+| `ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11` | `gcr.io/kasten-images/kanister-tools:9.0.11` | `kubectl` v1.32.0, `jq` | [`../images/kasten-tools/Dockerfile`](../images/kasten-tools/Dockerfile) |
 
 To rebuild for a different Kasten version:
 ```bash
@@ -136,8 +196,12 @@ docker push ghcr.io/kastenhq/blueprint-ai/kasten-tools:<version>
 ```bash
 helm repo add mariadb-operator https://helm.mariadb.com/mariadb-operator
 helm repo update
-helm install mariadb-operator mariadb-operator/mariadb-operator \
-  --namespace mariadb-operator --create-namespace \
+# The CRDs are in a separate chart. Install it first: without the CRDs, the operator pod
+# restarts in a loop ("Unable to create controller").
+helm install mariadb-operator-crds mariadb-operator/mariadb-operator-crds --version 25.10.4 \
+  --namespace mariadb-operator --create-namespace
+helm install mariadb-operator mariadb-operator/mariadb-operator --version 25.10.4 \
+  --namespace mariadb-operator \
   --wait
 ```
 
@@ -150,6 +214,13 @@ kubectl apply -f operator/mariadb.yaml
 # Wait for the instance to be ready
 kubectl wait mariadb/mariadb -n mariadb-test --for=condition=Ready --timeout=120s
 ```
+
+> **Storage class**: `ebs-sc` (in `operator/mariadb.yaml`) is the AWS EBS CSI storage class used
+> in our test environment. Replace it with a storage class that supports CSI snapshots on your
+> cluster (for example, `managed-csi` on AKS, `standard-rwo` on GKE, your custom class on
+> bare-metal, and so on). The class must have a matching `VolumeSnapshotClass` registered with
+> Kasten. Do **not** use legacy in-tree classes (for example, `gp2` on AWS) — they do not
+> support CSI snapshots.
 
 ### 3 — Create test data
 
@@ -182,9 +253,72 @@ kubectl apply -f blueprint.yaml
 kubectl apply -f blueprintbinding.yaml
 ```
 
-### 5 — Verify the restore (after backup)
+### 5 — Back up with Kasten
 
-After a restore, re-run the SELECT to confirm data is recovered:
+Create an on-demand policy for the namespace and run it. Replace `s3-rph` with a Location
+profile on your cluster:
+
+```bash
+kubectl apply -f - <<'EOF'
+apiVersion: config.kio.kasten.io/v1alpha1
+kind: Policy
+metadata:
+  name: mariadb-community-operator-standalone
+  namespace: kasten-io
+spec:
+  frequency: '@onDemand'
+  selector:
+    matchExpressions:
+      - key: k10.kasten.io/appNamespace
+        operator: In
+        values: [mariadb-test]
+  actions:
+    - action: backup
+      backupParameters:
+        profile: {name: s3-rph, namespace: kasten-io}
+EOF
+
+kubectl create -f - <<'EOF'
+apiVersion: actions.kio.kasten.io/v1alpha1
+kind: RunAction
+metadata:
+  generateName: run-mariadb-
+  namespace: kasten-io
+spec:
+  subject:
+    kind: Policy
+    name: mariadb-community-operator-standalone
+    namespace: kasten-io
+EOF
+kubectl get restorepoint -n mariadb-test
+```
+
+### 6 — Corrupt the data and restore in place
+
+No preparation is needed on Kasten 9.0.10+: `restorePrehook` stops the operator (see
+[Before a restore](#before-a-restore-what-restoreprehook-does)).
+
+```bash
+kubectl exec -n mariadb-test mariadb-0 -c mariadb -- bash -c '
+mariadb -uroot -p"${MARIADB_ROOT_PASSWORD}" -e "USE test; DROP TABLE employees;"'
+
+kubectl create -f - <<'EOF'
+apiVersion: actions.kio.kasten.io/v1alpha1
+kind: RestoreAction
+metadata:
+  generateName: restore-mariadb-
+  namespace: mariadb-test
+spec:
+  subject:
+    apiVersion: apps.kio.kasten.io/v1alpha1
+    kind: RestorePoint
+    name: <RESTORE_POINT_NAME>
+    namespace: mariadb-test
+  targetNamespace: mariadb-test
+EOF
+```
+
+When the `RestoreAction` is `Complete`, re-run the SELECT to confirm the data is back:
 
 ```bash
 kubectl exec -n mariadb-test mariadb-0 -c mariadb -- bash -c '
@@ -194,13 +328,16 @@ mariadb -uroot -p"${MARIADB_ROOT_PASSWORD}" -e "USE test; SELECT * FROM employee
 ## Removing the test workload
 
 ```bash
-# Remove the blueprint and binding
+# Remove the policy, the blueprint and the binding
+kubectl delete policy mariadb-community-operator-standalone -n kasten-io --ignore-not-found
 kubectl delete -f blueprintbinding.yaml --ignore-not-found
 kubectl delete -f blueprint.yaml --ignore-not-found
 
-# Delete the MariaDB instance (operator garbage-collects the StatefulSet and pod;
-# the PVC is retained by default — delete it explicitly)
+# Delete the MariaDB instance. The operator garbage-collects the StatefulSet and pod it
+# created; a StatefulSet restored by Kasten has no owner, so delete it explicitly.
+# The PVC is retained by default — delete it explicitly too.
 kubectl delete -f operator/mariadb.yaml --ignore-not-found
+kubectl delete statefulset mariadb -n mariadb-test --ignore-not-found
 kubectl delete pvc storage-mariadb-0 -n mariadb-test --ignore-not-found
 
 # Delete the namespace and the root-password secret
@@ -208,6 +345,7 @@ kubectl delete namespace mariadb-test --ignore-not-found
 
 # Uninstall mariadb-operator (only if no other MariaDB instances exist in the cluster)
 helm uninstall mariadb-operator -n mariadb-operator
+helm uninstall mariadb-operator-crds -n mariadb-operator   # deletes the CRDs
 kubectl delete namespace mariadb-operator --ignore-not-found
 
 # Delete the restorepoint content for this namespace 
