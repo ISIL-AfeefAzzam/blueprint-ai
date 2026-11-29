@@ -9,8 +9,11 @@ The `backupPrehook` uses `KubeExec` to run `cbbackupmgr backup` inside the keepe
 which connects to the Couchbase cluster over the network and writes an incremental backup to
 `/backup/data/kasten-repo`. Kasten then snapshots both the data PVC and the backup PVC.
 
-On restore, Kasten restores the backup PVC from its snapshot. The `restorePosthook` then:
-1. Resumes the CouchbaseCluster (if it was scaled down during the manual pre-restore steps)
+On restore, the `restorePrehook` first pauses the CouchbaseCluster and stops the operator, the
+admission controller, the keeper and the Couchbase pods (Kasten 9.0.10 and later; see
+[Restore](#restore)). Kasten then restores the PVCs and the Deployments from the restore point.
+The `restorePosthook` then:
+1. Resumes the CouchbaseCluster (`spec.paused=false`)
 2. Waits for the cluster to become `Available`
 3. Runs `cbbackupmgr restore` from the keeper pod to replay all backup data into Couchbase
 
@@ -46,11 +49,20 @@ from the archive, giving a consistent point-in-time view.
 
 | Component | Version |
 |---|---|
-| Kubernetes | 1.32 (EKS) |
-| Kasten | 8.5.4 |
+| Kubernetes | 1.33 (EKS) |
+| Kasten | 9.0.11 |
 | Couchbase Operator Helm chart | `couchbase-operator-2.90.0` |
 | Couchbase Operator | 2.9.0 |
 | Couchbase Server | 7.6.6 |
+| Storage class | `ebs-sc` (AWS EBS CSI, gp3), VolumeSnapshotClass `ebs-vsc` |
+| Tool image (`KubeTask` phases) | `ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11` ([Dockerfile](../images/kasten-tools/Dockerfile)) |
+| Keeper image | `couchbase/server:7.6.6` (no custom image) |
+
+> **Kasten 9.0.10 or later is needed for the automatic restore preparation** (`restorePrehook`).
+> Check your version with `helm ls -n kasten-io` (or, on OpenShift,
+> `kubectl get csv -n kasten-io`). On an older Kasten, the backup and the `restorePosthook` work
+> as before, but Kasten ignores `restorePrehook`: follow the manual steps in
+> [Restore](#restore) before each restore.
 
 ---
 
@@ -63,11 +75,19 @@ from the archive, giving a consistent point-in-time view.
 helm repo add couchbase https://couchbase-charts.storage.googleapis.com/
 helm repo update
 
-# Install the operator into the application namespace
+# Install the operator and the admission controller into the application namespace.
+# install.couchbaseCluster=false: by default the chart also deploys a sample cluster,
+# which this example does not use (it creates cb-example below).
 helm install couchbase-operator couchbase/couchbase-operator \
+  --version 2.90.0 \
   --namespace couchbase-test \
-  --create-namespace
+  --create-namespace \
+  --set install.couchbaseCluster=false
 ```
+
+> The operator and the admission controller run in the **same namespace** as the cluster here,
+> so Kasten backs them up and restores them with it. The `restorePrehook` stops them before the
+> restore, and Kasten starts them again when it restores their Deployments.
 
 ### Deploy the Couchbase Cluster
 
@@ -124,8 +144,27 @@ kubectl wait couchbasecluster cb-example -n couchbase-test \
 ### Create test data
 
 ```bash
-# Create JSON documents in the default bucket
+# Create the bucket. The cluster has buckets.managed=true, so the operator creates in
+# Couchbase every CouchbaseBucket of the namespace.
+kubectl apply -n couchbase-test -f - <<'EOF'
+apiVersion: couchbase.com/v2
+kind: CouchbaseBucket
+metadata:
+  name: default
+spec:
+  memoryQuota: 100Mi
+EOF
+
 CB_POD=$(kubectl get pod -n couchbase-test -l couchbase_cluster=cb-example -o jsonpath='{.items[0].metadata.name}')
+
+# Wait until the bucket exists in Couchbase, then create a primary index (needed by SELECT)
+until kubectl exec -n couchbase-test $CB_POD -- curl -sf -u Administrator:password \
+  http://localhost:8091/pools/default/buckets/default -o /dev/null; do sleep 5; done
+kubectl exec -n couchbase-test $CB_POD -- \
+  /opt/couchbase/bin/cbq -u Administrator -p password -e http://localhost:8093 \
+  --script='CREATE PRIMARY INDEX ON `default`;'
+
+# Create JSON documents in the default bucket
 
 kubectl exec -n couchbase-test $CB_POD -- \
   /opt/couchbase/bin/cbq -u Administrator -p password -e http://localhost:8093 \
@@ -163,36 +202,81 @@ kubectl apply -f blueprintbinding.yaml
 |---|---|---|---|
 | `backupPrehook` | `cbBackup` | `KubeExec` | Creates backup repo if absent; runs `cbbackupmgr backup` (full on first run, incremental on subsequent runs) inside the keeper pod. Uses `$USERNAME`, `$PASSWORD`, `$CLUSTER` env vars injected into the keeper container. Calls `sync` after backup completes to flush the OS page cache to the EBS volume — without this, cbbackupmgr's sqlite index files may be 0-byte on the snapshot, causing "invalid Rift index" errors on restore. |
 | `backupPosthook` | `cbVerify` | `KubeExec` | Runs `cbbackupmgr info` to confirm the backup was written to the PVC before Kasten takes the PVC snapshot. |
+| `restorePrehook` | `stopCluster` | `KubeTask` | **Kasten 9.0.10+.** Runs before Kasten changes anything, and only if the keeper Deployment exists in the target namespace. Derives the cluster name from the keeper name, then: (1) sets `spec.paused=true` on the CouchbaseCluster while the admission controller still runs; (2) scales the operator and the admission controller Deployments to 0; (3) scales the keeper to 0; (4) deletes the Couchbase pods; (5) waits up to 180 s for each group of pods to go away, force-deletes what is left, and **exits 1 if a pod is still there**. Idempotent: on a second run, a cluster already paused, Deployments already at 0 and pods already gone are accepted. |
 | `restorePosthook` | `resumeCluster` | `KubeTask` | Derives the cluster name from the keeper Deployment name (strips `-keeper` suffix), patches `spec.paused=false`, then polls until the cluster is `Available`. |
 | `restorePosthook` | `cbRestore` | `KubeExec` | Polls the Couchbase REST API until it accepts connections (cluster `Available` status does not guarantee the REST API is ready). Clears stale archive locks, then runs `cbbackupmgr restore --force-updates --restore-partial-backups --purge` from the keeper pod. `--purge` clears any incomplete restore-progress state left in the backup PVC by a previous failed attempt. Uses `$USERNAME`, `$PASSWORD`, `$CLUSTER` env vars from the keeper container. |
 
 ---
 
-## Manual pre-restore preparation
+## Backup
 
-**You must pause the CouchbaseCluster manually** before triggering a Kasten restore, otherwise
-the Couchbase operator will race against Kasten's PVC deletion and the restore will time out.
-Run the steps below manually before triggering the restore.
+Create a policy that selects the namespace and uses a Location profile for the Kanister
+actions, then run it:
 
-### Manual pre-restore steps
+```bash
+kubectl apply -f - <<'EOF'
+apiVersion: config.kio.kasten.io/v1alpha1
+kind: Policy
+metadata:
+  name: couchbase-blueprint-policy
+  namespace: kasten-io
+spec:
+  frequency: '@onDemand'
+  selector:
+    matchExpressions:
+      - key: k10.kasten.io/appNamespace
+        operator: In
+        values: [couchbase-test]
+  actions:
+    - action: backup
+      backupParameters:
+        profile:
+          name: <LOCATION_PROFILE>
+          namespace: kasten-io
+EOF
 
-The goal is to scale everything down so Kasten can freely delete and restore PVCs without
-operator reconciliation conflicts. Scaling down the operator Deployments prevents them from
-recreating workload pods or PVCs while Kasten operates.
+kubectl create -f - <<'EOF'
+apiVersion: actions.kio.kasten.io/v1alpha1
+kind: RunAction
+metadata:
+  generateName: run-couchbase-
+  namespace: kasten-io
+spec:
+  subject:
+    kind: Policy
+    name: couchbase-blueprint-policy
+    namespace: kasten-io
+EOF
+```
+
+---
+
+## Restore
+
+### What happens
+
+The operator, the admission controller and the keeper run in the application namespace, so they
+are in the restore point. An in-place restore runs in this order:
+
+1. **`restorePrehook`** (Kasten 9.0.10+) pauses the CouchbaseCluster, then stops the operator,
+   the admission controller, the keeper and the Couchbase pods. The order matters:
+   - the pause needs the admission controller, because the admission controller checks every
+     change to a CouchbaseCluster (its webhook has `failurePolicy: Fail`);
+   - the Couchbase pods are deleted only after the operator is stopped, so nothing can start a
+     Couchbase pod again on the old PVCs.
+
+   If the pods do not go away within the timeout, the hook fails, and Kasten stops the restore
+   **before** it changes anything.
+2. **Kasten** replaces the PVCs with the ones from the restore point, and restores the
+   Deployments with their original replica counts. The operator and the admission controller
+   start again.
+3. **`restorePosthook`** sets `spec.paused=false`, waits for the cluster to be `Available`, then
+   replays the backup with `cbbackupmgr restore` from the keeper.
+
+No manual step is needed. Start the restore from the Kasten dashboard, or:
 
 ```bash
 NAMESPACE=couchbase-test
-
-# 1. Scale down all Deployments and StatefulSets in the namespace
-#    (this includes the operator, admission controller, and keeper)
-kubectl scale deployment --all -n $NAMESPACE --replicas=0
-kubectl scale statefulset --all -n $NAMESPACE --replicas=0
-
-# 2. Wait for pods to terminate, then force-kill any stragglers
-kubectl wait pod --all -n $NAMESPACE --for=delete --timeout=120s 2>/dev/null || true
-kubectl delete pod --all -n $NAMESPACE --force --grace-period=0 2>/dev/null || true
-
-# 3. Trigger the Kasten restore (replace placeholders)
 kubectl get restorepoint -n $NAMESPACE        # pick the restore point to use
 kubectl create -f - --validate=false <<EOF
 apiVersion: actions.kio.kasten.io/v1alpha1
@@ -207,16 +291,88 @@ spec:
     name: <RESTORE_POINT_NAME>
     namespace: $NAMESPACE
   targetNamespace: $NAMESPACE
-  # No profile needed — Kasten extracts the location profile from the RestorePointContent.
 EOF
-
-# 4. After the restore completes, the restorePosthook will automatically:
-#    - Scale everything back up (Deployments and StatefulSets are restored to their
-#      original replica counts by the spec restore)
-#    - Wait for the CouchbaseCluster to be Available
-#    - Clear any stale cbbackupmgr archive lock from the restored PVC
-#    - Run cbbackupmgr restore --force-updates --restore-partial-backups to reload the data
 ```
+
+### Test results (Kasten 9.0.11, EKS 1.33)
+
+Two in-place restores of the same restore point. Before each one, we deleted `user:alice` and
+changed the `role` of `user:bob`. All Kasten operations used a `RunAction` or a `RestoreAction`.
+
+| | Restore 1: no manual step | Restore 2: the manual steps were run first |
+|---|---|---|
+| State before the restore | Everything running | Deployments at 0, no pod |
+| `restorePrehook` | Ran, 35 s. Paused the cluster, scaled the operator, admission controller and keeper to 0, deleted `cb-example-0000`. The keeper pod took 28 s to stop. | Ran, 5 s. The pause was refused (`failed calling webhook "couchbase-operator-couchbase-admission-controller..."`), the operator was already at 0, so the hook printed a warning and went on. Nothing else to stop. |
+| Couchbase pod created again by the operator | 2 min 30 s after the start | 1 min 51 s after the start |
+| `restorePosthook` REST API wait | 11 attempts (about 100 s) | 8 attempts (about 70 s) |
+| `RestoreAction` | `Complete`, 239 s | `Complete`, 157 s |
+| After the restore | Replicas back to 1, cluster `Available`, not paused, 3 documents back as they were | Same |
+
+Key lines from the `kanister-svc` log (restore 1):
+
+```
+Executing phase stopCluster
+=== Couchbase restore pre-hook: stopping cluster cb-example in couchbase-test ===
+CouchbaseCluster cb-example paused.
+deployment.apps/couchbase-operator-couchbase-admission-controller scaled
+deployment.apps/couchbase-operator-couchbase-operator scaled
+deployment.apps/cb-example-keeper scaled
+pod "cb-example-0000" deleted
+Cluster cb-example, its operator and its keeper are stopped. Kasten can restore.
+Completed phase stopCluster
+...
+Executing phase resumeCluster
+Executing phase cbRestore
+  Attempt 11/30: REST API is ready.
+Restore completed successfully.
+Completed phase cbRestore
+```
+
+> **`Available=True` in `resumeCluster` does not prove much.** In both restores, `resumeCluster`
+> saw `Available=True` at its first attempt: the CouchbaseCluster status still held the value from
+> before the restore, because the operator had not reconciled the cluster yet. The wait that
+> matters is the REST API wait in `cbRestore` (30 attempts, 10 s apart). If your cluster takes
+> more than 5 minutes to start, increase that loop.
+
+### When the hook does not run
+
+Kasten calls `restorePrehook` only if the keeper Deployment exists in the target namespace. It
+is **not** called after the namespace was deleted, or for a restore into a new namespace. There
+is nothing to stop in those cases: no operator, no Couchbase pod and no old PVC exist yet.
+**Not tested** with this blueprint.
+
+### If a restore fails after the hook ran
+
+Kasten does not undo the hook. If the restore fails after `restorePrehook` (for example, during
+the volume restore), the cluster stays paused and the operator stays stopped. Run the restore
+again, or start them again by hand:
+
+```bash
+NAMESPACE=couchbase-test
+kubectl scale deployment -n $NAMESPACE --replicas=1 \
+  -l 'app.kubernetes.io/name in (couchbase-operator,couchbase-admission-controller)'
+kubectl rollout status deployment -n $NAMESPACE \
+  -l app.kubernetes.io/name=couchbase-admission-controller
+kubectl patch couchbasecluster cb-example -n $NAMESPACE --type=merge -p '{"spec":{"paused":false}}'
+kubectl scale deployment cb-example-keeper -n $NAMESPACE --replicas=1
+```
+
+### Only on Kasten before 9.0.10 (the action is ignored there)
+
+Kasten before 9.0.10 ignores `restorePrehook`. Stop everything by hand before you start the
+restore. Otherwise the operator recreates Couchbase pods while Kasten replaces the PVCs, and the
+restore times out:
+
+```bash
+NAMESPACE=couchbase-test
+kubectl scale deployment --all -n $NAMESPACE --replicas=0
+kubectl scale statefulset --all -n $NAMESPACE --replicas=0
+kubectl wait pod --all -n $NAMESPACE --for=delete --timeout=120s 2>/dev/null || true
+kubectl delete pod --all -n $NAMESPACE --force --grace-period=0 2>/dev/null || true
+```
+
+Then start the restore as above. Kasten restores the Deployments with their original replica
+counts, and `restorePosthook` does the rest.
 
 ---
 
@@ -225,11 +381,18 @@ EOF
 ### Remove the test namespace and workloads
 
 ```bash
-# Remove the operator Helm release (and the CouchbaseCluster, keeper, etc.)
+# Delete the cluster and the bucket while the operator still runs
+kubectl delete couchbasecluster cb-example -n couchbase-test
+kubectl delete couchbasebucket default -n couchbase-test
+
+# Remove the operator Helm release (operator and admission controller)
 helm uninstall couchbase-operator -n couchbase-test
 
-# Delete the namespace (also removes the PVCs)
+# Delete the namespace (also removes the keeper and the PVCs)
 kubectl delete namespace couchbase-test
+
+# Delete the policy
+kubectl delete policy couchbase-blueprint-policy -n kasten-io
 ```
 
 ### Remove blueprint resources from kasten-io
