@@ -52,7 +52,8 @@ d.cards(
             "CNPG owns the PVC lifecycle, and that turns out to be an advantage: given "
             "a replica PVC with data, it promotes it to primary by itself.",
             "",
-            "The blueprint only has to wait for the cluster to report Ready.",
+            "The blueprint deletes the Cluster CR before the restore and waits for "
+            "Ready after it. No manual step on Kasten 9.0.10+.",
         ]),
     ])
 
@@ -88,12 +89,12 @@ d.hero(
 
 d.split_dark(
     "Restore",
-    "Delete the CR.\n", "The operator rebuilds.",
+    "No manual step.\n", "The operator rebuilds.",
     [
-        ("01", "DELETE THE CLUSTER CR BY HAND",
+        ("01", "restorePrehook DELETES THE CLUSTER CR",
          "CNPG owns the PVC lifecycle, so deleting the Cluster CR makes the operator "
-         "stop all pods and garbage-collect the PVCs. Confirm the pods and PVCs are "
-         "gone before triggering the restore."),
+         "stop all pods and delete the PVCs. The hook waits until they are gone, then "
+         "Kasten restores. Kasten 9.0.10+; on older versions, delete the CR by hand."),
         ("02", "KASTEN RESTORES, CNPG PROMOTES",
          "Kasten restores the replica PVC with its original CNPG labels and recreates "
          "the Cluster CR. The operator sees an existing replica PVC holding data — "
@@ -102,7 +103,8 @@ d.split_dark(
          "CNPG creates a new replica by streaming replication from the promoted "
          "primary, and restorePosthook waits for the cluster condition Ready."),
     ],
-    left_body="No initdb is run at any point. That is the detail that makes this "
+    left_body="The hook runs only for an in-place restore, when the CR exists. "
+              "No initdb is run at any point. That is the detail that makes this "
               "restore trustworthy: the operator recognises real data on the volume "
               "and adopts it, rather than initialising an empty cluster over the top "
               "of it.")
@@ -116,22 +118,24 @@ d.table_slide(
          "Finds a replica pod and pauses WAL replay with pg_wal_replay_pause()."),
         ("backupPosthook",
          "Resumes WAL replay on the same replica with pg_wal_replay_resume()."),
+        ("restorePrehook",
+         "Kasten 9.0.10+, in-place restore only. Deletes the Cluster CR and waits "
+         "until its pods and PVCs are gone (fails after 10 minutes)."),
         ("restorePosthook",
          "Waits for the cluster condition Ready — the operator handles primary "
          "promotion by itself."),
     ],
     col_widths=[2.9, 9.4],
-    row_heights=[0.5, 0.7, 0.7, 0.8],
+    row_heights=[0.5, 0.6, 0.6, 0.7, 0.7],
     cards=[
         ('file_list', "TESTED VERSIONS", [
-            "Kubernetes 1.31, OpenShift 4.18.6, Kasten 9.0.5, CNPG Helm chart "
-            "cloudnative-pg 0.28.3, CNPG operator 1.29.1, PostgreSQL 18.3, Azure Disk "
-            "CSI storage class managed-csi, tool image kasten-tools:9.0.5."]),
-        ('history_clock', "DEVELOPED TWICE OVER", [
-            "First developed on EKS 1.32 with Kasten 8.5.4 and CNPG 1.29.0, then "
-            "re-validated end to end on the OpenShift cluster above. Re-validating on "
-            "a second platform is what confirmed the blueprint itself carries no "
-            "platform assumptions."]),
+            "EKS 1.33, Kasten 9.0.11, CNPG Helm chart cloudnative-pg 0.28.3, CNPG "
+            "operator 1.29.1, PostgreSQL 18.3, AWS EBS CSI storage class ebs-sc, tool "
+            "image kasten-tools:9.0.11."]),
+        ('history_clock', "VALIDATED THREE TIMES", [
+            "EKS 1.32 with Kasten 8.5.4, then OpenShift 4.18.6 with Kasten 9.0.5, "
+            "then EKS 1.33 with Kasten 9.0.11 when restorePrehook was added. The "
+            "blueprint itself carries no platform assumptions."]),
     ])
 
 d.ending("THE REPLICA HOLDS STILL SO THE PRIMARY NEED NOT",

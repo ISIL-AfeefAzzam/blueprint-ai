@@ -7,19 +7,25 @@ Backup and restore for [CloudNativePG](https://cloudnative-pg.io/) PostgreSQL cl
 
 | Component | Version |
 |---|---|
-| Kubernetes | `1.31` |
-| OpenShift | `4.18.6` |
-| Kasten | `9.0.5` |
+| Kubernetes | `1.33` (EKS) |
+| Kasten | `9.0.11` |
 | CNPG Helm chart | `cloudnative-pg 0.28.3` |
 | CNPG operator | `1.29.1` |
 | PostgreSQL | `18.3` |
-| Storage | Azure Disk CSI (`managed-csi`) |
-| Tool image | `ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.5` ([Dockerfile](../images/kasten-tools/Dockerfile)) |
+| Storage | AWS EBS CSI (`ebs-sc`, gp3) |
+| Tool image | `ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11` ([Dockerfile](../images/kasten-tools/Dockerfile)) |
 
-The blueprint was first developed on EKS `1.32` with Kasten `8.5.4` and CNPG `1.29.0`, then
-re-validated end-to-end on the OpenShift cluster above. Nothing in `blueprint.yaml` is
-platform-specific — only the **operator installation** needs an OpenShift adjustment, described
-in [Prerequisites](#install-the-cnpg-operator).
+The blueprint was first developed on EKS `1.32` with Kasten `8.5.4` and CNPG `1.29.0`. It was
+then validated on OpenShift `4.18.6` with Kasten `9.0.5` (without `restorePrehook`). The
+`restorePrehook` action was added later, and the blueprint was validated again end-to-end on the
+EKS cluster above. Nothing in `blueprint.yaml` is platform-specific — only the **operator
+installation** needs an OpenShift adjustment, described in
+[Prerequisites](#install-the-cnpg-operator).
+
+> **On Kasten 9.0.10 or later there is no manual step before a restore.** The `restorePrehook`
+> action deletes the `Cluster` CR for you. An older Kasten ignores the action: there you must
+> delete the CR by hand before the restore (see
+> [Preparation before a restore](#preparation-before-a-restore)).
 
 ## Pattern
 
@@ -38,8 +44,11 @@ The quiesced replica's PVC snapshot is the sole source of truth for restore.
 
 ### Restore
 
-1. Manually delete the CNPG Cluster CR before restore. The operator stops all pods and
-   garbage-collects PVCs (CNPG owns PVC lifecycle).
+1. `restorePrehook` deletes the CNPG `Cluster` CR and waits until its pods and PVCs are gone.
+   The operator owns the pods and the PVCs, so deleting the CR removes them. Kasten then restores
+   into a namespace with no CNPG objects left. Kasten calls this action only when the `Cluster`
+   CR exists in the target namespace (in-place restore). After a namespace loss, or for a restore
+   into a new namespace, there is nothing to delete and Kasten does not call it.
 2. Kasten restores the replica PVC from the quiesced snapshot, with its original CNPG labels.
 3. Kasten recreates the Cluster CR from the backup.
 4. The CNPG operator detects the existing replica PVC with data (`latestGeneratedNode > 0`),
@@ -53,22 +62,32 @@ The quiesced replica's PVC snapshot is the sole source of truth for restore.
 |---|---|
 | `backupPrehook` | Finds a replica pod, pauses WAL replay (`pg_wal_replay_pause()`) |
 | `backupPosthook` | Resumes WAL replay on the same replica (`pg_wal_replay_resume()`) |
+| `restorePrehook` | Kasten 9.0.10+, in-place restore only. Deletes the `Cluster` CR, then waits (up to 10 minutes) until the CR, its pods and its PVCs (label `cnpg.io/cluster=<name>`) are gone. Exits with an error if they are still there after 10 minutes |
 | `restorePosthook` | Waits for the cluster condition `Ready` (operator handles primary promotion automatically) |
 
-## Manual pre-restore preparation
+## Preparation before a restore
 
-Perform these steps manually before triggering a Kasten restore:
+On Kasten 9.0.10 or later there is nothing to do by hand.
 
-```bash
-# Delete the Cluster CR — operator will terminate all pods and remove PVCs
-kubectl delete cluster.postgresql.cnpg.io pg-cluster -n cnpg-test
+Why the `Cluster` CR must go before the restore: CNPG owns the PVCs. While the CR and its pods
+run, the old PVCs are in use and the operator keeps managing them. Once the CR is deleted, the
+operator stops the pods and deletes the PVCs, and Kasten restores into an empty namespace.
 
-# Confirm all pods and PVCs are gone
-kubectl get pods -n cnpg-test
-kubectl get pvc -n cnpg-test
-```
+`restorePrehook` does this. It is safe to run again: if the CR is already gone, it finds nothing
+to delete and the wait ends at once. If the pods or PVCs are still there after 10 minutes, the
+hook fails. Kasten tries a failing hook 3 times, then the restore fails before Kasten restores
+anything. The CR is already deleted at that point: find out why the pods or PVCs stay (a
+finalizer, a stuck volume detach), then run the restore again.
 
-Once the restore completes, `restorePosthook` waits for the cluster to be ready automatically.
+> **Only on Kasten before 9.0.10** (the `restorePrehook` action is ignored there): delete the CR
+> by hand and wait until the pods and PVCs are gone before you create the `RestoreAction`:
+>
+> ```bash
+> kubectl delete clusters.postgresql.cnpg.io pg-cluster -n cnpg-test
+> kubectl wait pod -n cnpg-test -l cnpg.io/cluster=pg-cluster --for=delete --timeout=5m
+> kubectl wait pvc -n cnpg-test -l cnpg.io/cluster=pg-cluster --for=delete --timeout=5m
+> kubectl get pods,pvc -n cnpg-test   # must show nothing
+> ```
 
 ## Kasten policy — PVC resource filter (required)
 
@@ -198,10 +217,10 @@ kubectl apply -f blueprint.yaml
 kubectl apply -f blueprintbinding.yaml
 ```
 
-Both hooks run in the shared `kasten-tools` image (`kanister-tools` plus `kubectl` and `jq`),
+All hooks run in the shared `kasten-tools` image (`kanister-tools` plus `kubectl` and `jq`),
 built from [../images/kasten-tools/Dockerfile](../images/kasten-tools/Dockerfile). The tag must
-match the Kasten version installed on the cluster — here `9.0.5`. Detect yours with
-`helm ls -n kasten-io`, and if it differs, update the two `image:` lines in `blueprint.yaml`.
+match the Kasten version installed on the cluster — here `9.0.11`. Detect yours with
+`helm ls -n kasten-io`, and if it differs, update the three `image:` lines in `blueprint.yaml`.
 
 ## Deploy the test workload
 
@@ -218,13 +237,13 @@ spec:
   instances: 2
   storage:
     size: 1Gi
-    storageClass: managed-csi
+    storageClass: ebs-sc
 EOF
 ```
 
-> **Storage class**: `managed-csi` is the Azure Disk CSI storage class used in our test
-> environment. Replace it with a storage class that supports CSI snapshots on your cluster
-> (for example, `ebs-sc` on AWS, `standard-rwo` on GKE, your custom class on bare-metal, and so on).
+> **Storage class**: `ebs-sc` is the AWS EBS CSI storage class used in our test environment.
+> Replace it with a storage class that supports CSI snapshots on your cluster
+> (for example, `managed-csi` on AKS, `standard-rwo` on GKE, your custom class on bare-metal, and so on).
 > The class must have a matching `VolumeSnapshotClass` registered with Kasten.
 > Do **not** use legacy in-tree classes (for example, `gp2` on AWS) — they do not support CSI snapshots.
 
@@ -307,16 +326,12 @@ kubectl exec -n cnpg-test pg-cluster-1 -- \
 
 ## Restore
 
-Delete the `Cluster` CR first — the operator then terminates the pods and garbage-collects the
-PVCs, so Kasten restores into an empty namespace:
+Create the `RestoreAction` while the cluster still runs. `restorePrehook` deletes the `Cluster`
+CR and waits until its pods and PVCs are gone, before Kasten restores anything. (On Kasten before
+9.0.10, delete the CR by hand first — see
+[Preparation before a restore](#preparation-before-a-restore).)
 
 ```bash
-# delete the cnpg cluster
-kubectl delete clusters.postgresql.cnpg.io pg-cluster -n cnpg-test
-
-# both pods and both PVCs must be gone before restoring
-kubectl get pods,pvc -n cnpg-test
-
 RESTORE_POINT=$(kubectl get restorepoint -n cnpg-test \
   -o jsonpath='{.items[-1].metadata.name}')
 
@@ -336,7 +351,7 @@ spec:
 EOF
 ```
 
-> **`profile` on Kasten 9.x and on 8.x.** On Kasten `9.0.5` no `profile` is needed in the
+> **`profile` on Kasten 9.x and on 8.x.** On Kasten `9.0.5` and `9.0.11` no `profile` is needed in the
 > `RestoreAction`: Kasten extracts the location profile from the `RestorePointContent` on its own,
 > which is how the restore above was validated. On Kasten `8.x` that extraction is unreliable and
 > the restore fails **after the volumes have been restored**, with the `restorePosthook` never
@@ -348,12 +363,33 @@ EOF
 >     namespace: kasten-io
 > ```
 
-Wait for the restore to finish, then confirm the posthook ran:
+Wait for the restore to finish, then confirm that both hooks ran:
 
 ```bash
 kubectl get restoreaction -n cnpg-test
-kubectl logs -n kasten-io -l component=kanister --tail=2000 | grep -E 'restorePosthook|waitForClusterReady'
+
+# restorePrehook output
+kubectl logs -n kasten-io -l component=kanister --tail=5000 \
+  | grep -oE '"Pod_Out":"(Deleting CNPG|Waiting: remaining|Cluster pg-cluster)[^"]*"'
+# "Pod_Out":"Deleting CNPG Cluster cnpg-test/pg-cluster before the restore"
+# "Pod_Out":"Waiting: remaining pod/pg-cluster-1 pod/pg-cluster-2 persistentvolumeclaim/pg-cluster-1 ..."
+# "Pod_Out":"Cluster pg-cluster: CR, pods and PVCs are gone after 11s"
+
+# One ActionSet per hook that ran
+kubectl logs -n kasten-io -l component=kanister --tail=5000 \
+  | grep -oE 'k10-restore(pre|post)hook-cnpg-blueprint-[a-z0-9-]*' | sort -u
 ```
+
+### Restore tests on Kasten 9.0.11
+
+| Test | Result |
+|---|---|
+| In-place restore. The `Cluster` CR, both pods and both PVCs exist. No manual step. | `restorePrehook` ran once: the CR, pods and PVCs were gone after 11 s. Kasten then restored the replica PVC and the CR. `restorePosthook` waited 43 s for `Ready`. `RestoreAction` `Complete` in 97 s. The 5 rows are back. |
+| Restore after deleting the `Cluster` CR by hand (the path for Kasten before 9.0.10) | `restorePrehook` was not called (the CR did not exist), and nothing failed. `restorePosthook` ran. `RestoreAction` `Complete` in 79 s. The 5 rows are back. |
+
+Not tested: the hook failure path (pods or PVCs still there after 10 minutes), and a restore after
+deleting the whole namespace. In the second case the CR does not exist, so the restore takes the
+same path as the second test above.
 
 The CNPG operator promotes the restored replica PVC to primary, so the primary is now
 `pg-cluster-2` and a fresh replica `pg-cluster-3` is built by streaming replication:
