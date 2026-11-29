@@ -58,6 +58,7 @@ Kasten only recognizes these names. Any other action name is silently ignored.
 | `backupPrehook` | Before PVC snapshots are initiated| Quiesce, or create dump PVC |
 | `backup` | Blueprint manages data movement | **Avoid** — use PVC snapshots |
 | `backupPosthook` | After PVC snapshots are ready | Unquiesce, or delete dump PVC |
+| `restorePrehook` | Before an in-place restore changes anything — **only if the bound resource exists** (Kasten 9.0.10+) | Pause an operator, scale down, remove a conflicting resource |
 | `restore` | Blueprint manages data movement | **Avoid** |
 | `restorePosthook` | After PVC restore | Post-restore init, cache warming |
 
@@ -429,7 +430,31 @@ kubectl get csv -n kasten-io -o jsonpath='{.items[?(@.spec.displayName=="Kasten 
 
 Omit the operator row for workloads deployed without an operator (plain Helm chart only).
 
-Any preparation the operator must perform before triggering a Kasten restore (pausing an operator, scaling down, deleting a CR, and so on) must be documented as manual steps in the `README.md`.
+**Automate the preparation before a restore with `restorePrehook` (Kasten 9.0.10+).** Pausing an
+operator, scaling down, deleting a CR that would conflict, and so on, belong in the blueprint, not
+in a list of manual steps. A reader who restores under pressure skips a step; the hook does not.
+Mechanics and test results are in
+[kasten-kanister.md](kasten-kanister.md#restoreprehook--preparation-before-a-restore-kasten-9010).
+The rules:
+
+1. **It runs only when the bound resource exists in the target namespace.** After a namespace
+   loss, or for a restore into a new namespace, it is not called. Test both cases: the in-place
+   restore (the hook runs) and the restore after deleting the namespace (it does not, and the
+   restore must still work).
+2. **Make it idempotent.** Kasten runs it again on a retry (3 attempts observed on `9.0.11`).
+3. **A failing hook stops the restore before any change**, so fail on purpose when the restore
+   would not be safe. But Kasten does not undo a hook that already ran.
+4. **Undo in `restorePosthook` what Kasten will not restore.** Kasten restores the resources of
+   the restore point after the hook, which overwrites a change the hook made to them. A change to
+   something outside the restore point (an operator in its own namespace) stays, and the posthook
+   must undo it — including after a failed restore, which the README must say how to recover from.
+5. **Keep the manual steps in the README for older Kasten versions**, marked *"only on Kasten
+   before 9.0.10"*. An older Kasten ignores the action, so adding it does not break the blueprint
+   there. Re-run Steps 2–5 on 9.0.10+ and update the versions table: an untested hook is not a
+   removed manual step.
+
+Any preparation that a hook cannot do (it must happen outside the cluster, or before the bound
+resource exists) must be documented as manual steps in the `README.md`.
 
 **Always include an "Initial prompt" section** at the end of the `README.md`, quoting the prompt
 that started the blueprint. This repository's premise is that blueprints are produced by prompting

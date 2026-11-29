@@ -262,11 +262,52 @@ documentation's logical backup examples — and, on OpenShift `DeploymentConfigs
 
 | Action | When Kasten calls it | Typical use |
 |---|---|---|
+| `restorePrehook` | **Before** Kasten changes anything in the target namespace, only if the bound resource already exists there. **Kasten 9.0.10+** | Pause an operator, scale down, remove a conflicting resource or finalizer |
 | `restore` | When the blueprint fully manages data movement | Avoid in Kasten context |
 | `restorePosthook` | **After** the PVCs are restored and after restore of CR metadata and before the onSuccess/onFailure associated action | Post-restore initialization, cache warming |
 
-> Any preparation the operator must perform before triggering a restore (pausing an operator,
-> scaling down, deleting a CR, and so on) is documented as manual steps in each blueprint's `README.md`.
+> On Kasten 9.0.10 and later, put the preparation before a restore (pausing an operator, scaling
+> down, deleting a CR, and so on) in `restorePrehook`; see the next section. On older versions,
+> the `restorePrehook` action is ignored, and the blueprint's `README.md` documents these steps
+> as manual steps.
+
+### `restorePrehook` — Preparation Before a Restore (Kasten 9.0.10+)
+
+Kasten added `restorePrehook` in `9.0.10` (release notes: *"Added the `restorePrehook` blueprint
+action, the restore-side counterpart to `backupPrehook`."*). It is a resource-bound action: assign
+it through the `kanister.kasten.io/blueprint` annotation or a BlueprintBinding.
+
+**Tested on Kasten `9.0.11`** (OpenShift 4.18, Azure Disk CSI). A Deployment with one PVC, bound
+by annotation; the hook records what it sees in a ConfigMap in `kasten-io`:
+
+| Test | Result |
+|---|---|
+| In-place restore, the Deployment and the PVC exist | `restorePrehook` runs **first**. It sees the old PVC (same UID, data not yet restored) and the Deployment still running at 1 replica. Kasten then replaces the PVC, then runs `restorePosthook`. |
+| Same, the hook exits 1 | Kasten runs the hook **3 times** (about 30 s apart), then the `RestoreAction` fails. PVC (same UID), data and replicas are unchanged. The hook output is in `status.error`. |
+| Restore after the Deployment and its PVC were deleted | `restorePrehook` is **not called** and nothing fails. `restorePosthook` runs as usual. |
+| Restore into a new namespace | `restorePrehook` is **not called**. `restorePosthook` runs with `.Object` in the **target** namespace. |
+
+What follows from this, and from the
+[action names reference](https://docs.kasten.io/latest/kanister/reference/action-names#restoreprehook-caveats)
+and the [phase lifecycle](https://docs.kasten.io/latest/kanister/reference/phase-lifecycle#per-resource-restore-processing):
+
+- **It runs only for a resource that exists in the target namespace.** It prepares an in-place
+  restore. After a namespace loss, or for a restore into a new namespace, it does not run, so the
+  blueprint must not depend on it for correctness in those cases. (Usually there is nothing to
+  prepare then: no running workload, no old PVC.)
+- **`.Object` is the live resource in the target namespace**, not the copy in the restore point.
+- **A failure stops the whole restore before any change.** Hooks of the other resources do not
+  run. Kasten does not undo a hook that already ran: if the hook paused an operator and a later
+  hook fails, the operator stays paused.
+- **Make it idempotent.** Kasten retries it, and a retried restore runs it again
+  (`kubectl delete --ignore-not-found`, `kubectl patch` to a fixed value, and so on).
+- **Kasten reads `restorePrehook` from the live blueprint**, not from the blueprint saved in the
+  restore point. A restore point taken before you added the action still gets it.
+- **Kasten restores the resource specs after the hook.** A replica count or a `paused: true` set by
+  the hook is overwritten when Kasten restores that resource from the restore point. Something the
+  hook changes on a resource that is **not** in the restore point (for example, an operator in
+  another namespace) stays as the hook left it, and `restorePosthook` must undo it.
+- It uses the `timeout.blueprintResourceHooks` timeout (20 minutes by default).
 
 > **Any action name other than the recognized ones above is silently ignored by Kasten.**
 
@@ -353,6 +394,8 @@ The following describes the backup and restore workflow:
 ### Restore
 
 - RestoreAction.preHook
+- for each resource in the restorePoint that exists in the target namespace
+  - Resource.restorePrehook (Kasten 9.0.10+; one resource at a time; a failure stops the restore before any change)
 - for each resource in the restorePoint
   - Deletion of Owned PVC 
   - Restore of Owned PVC OR recreation of empty PVC (manifest only) if Resource.restoreHook defined 
@@ -428,7 +471,7 @@ The context object is the Kubernetes resource the blueprint is bound to:
 | `.Phases.<phaseName>.Secrets.<objName>.Data.<key>` | Secret value — declared through `objects` at phase level |
 | `.Phases.<phaseName>.ConfigMaps.<objName>.Data.<key>` | ConfigMap value — declared through `objects` at phase level |
 | `.Phases.<name>.Output.<key>` | Output from a previous phase **within the same action execution** |
-| `.ArtifactsIn.<artifactName>.KeyValue.<key>` | Artifact value passed from a backup action — only available in restore actions and delete actions (`restore`, `restorePosthook`) through `inputArtifactNames` |
+| `.ArtifactsIn.<artifactName>.KeyValue.<key>` | Artifact value passed from a backup action — only available in restore actions and delete actions (`restorePrehook`, `restore`, `restorePosthook`) through `inputArtifactNames` |
 
 > **`.Namespace.Name` is NOT available in resource-bound blueprints.** It is only populated
 > when Kasten invokes an **action hook** (policy preHook / onSuccess / onFailure). In
@@ -458,7 +501,7 @@ phases:
 
 ### Passing Data from Backup Actions to Restore Actions Through outputArtifacts
 
-A backup action (`backupPrehook`, `backup`, `backupPosthook`) can declare `outputArtifacts` to store key-value metadata in the Kasten restore point alongside the object manifest. Restore actions (`restore`, `restorePosthook`) can then declare `inputArtifactNames` to consume that metadata through `.ArtifactsIn.<artifactName>.KeyValue.<key>`.
+A backup action (`backupPrehook`, `backup`, `backupPosthook`) can declare `outputArtifacts` to store key-value metadata in the Kasten restore point alongside the object manifest. Restore actions (`restorePrehook`, `restore`, `restorePosthook`) can then declare `inputArtifactNames` to consume that metadata through `.ArtifactsIn.<artifactName>.KeyValue.<key>`.
 
 This is useful when a restore action needs information that was only known at backup time (for example, a PVC name, a database identifier, a configuration value).
 
