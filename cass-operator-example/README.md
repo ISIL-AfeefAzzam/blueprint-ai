@@ -480,8 +480,14 @@ deselect the StatefulSets in the list of resources to restore — or the restore
 If a restore that included the StatefulSets stops at 94–95%: apply
 [cassandradatacenter.yaml](cassandradatacenter.yaml) by hand. The operator starts Cassandra in the
 waiting pods and Kasten continues (tested on Kasten `9.0.11`: `Complete` 143 s after the CR was
-applied, 5 rows back). The restored StatefulSets have no owner reference. You do not have to clean
-them up: the next restore's `restorePrehook` deletes them.
+applied, 5 rows back). The restored StatefulSets have no owner reference. The next restore's
+`restorePrehook` deletes them, but **until then, check the flush output of every backup**. With
+other operators on Kasten `9.0.11`, a restored StatefulSet without an owner made the next backups
+run without their hooks, with no error (see
+[kasten-kanister.md](../kasten-kanister.md#restoreprehook--preparation-before-a-restore-kasten-9010)).
+Backups in this state were not tested here. If the `flushed and synced` lines are missing, delete
+the 3 StatefulSets (`kubectl delete statefulset -n cassandra-test -l
+cassandra.datastax.com/datacenter=dc1`); the operator recreates them with an owner.
 
 ### Verify
 
@@ -515,6 +521,7 @@ of the `RestoreAction` to `Complete`. Tests 1–5 used a restore point taken wit
 | 6 | Backup with the StatefulSets excluded in the policy | `backupPrehook` ran and flushed the 3 nodes. Backup `Complete` in 130 s. The restore point holds the CR, the Secret and the 3 PVC snapshots, and no StatefulSet. |
 | 7 | Restore from 6 with **no filter**, no manual step | Hook: gone after 16 s. `Complete` in 221 s. 5 rows back. The operator created the StatefulSets, owned by the CR. |
 | 8 | Backup with the committed [policy.yaml](policy.yaml), then restore with no filter | Backup `Complete` in 116 s, 3 nodes flushed. Restore `Complete` in 222 s, 5 rows back. |
+| 9 | New datacenter, committed files: backup, restore, backup, restore, backup. Checks that the backup hooks still run after a restore | All 3 backups `Complete` in 112–113 s, each with its own `backupPrehook` and `3 node(s) flushed and synced`. Both restores `Complete` in 209 s, with no filter, 5 rows back. After each restore all 3 StatefulSets had an `ownerReference` to the new `CassandraDatacenter` (same UID as the restored CR): the operator created them, Kasten did not restore them. |
 
 PVCs restored by Kasten have no owner reference either, but this does not matter: cass-operator
 never sets one on these PVCs, and it deletes them by label when the CR is deleted. The hook also
@@ -532,7 +539,7 @@ heavy-load tests ([consistency-perf-test/](consistency-perf-test/)) were not rep
 |---|---|
 | Step 3 — flush, CSI snapshot, delete the CR, restore PVCs by hand | 5/5 rows back at `CONSISTENCY ALL`; host IDs kept across the IP change |
 | Step 5 — Kasten backup and restore, 5 rows (Kasten `9.0.6`, CR deleted by hand) | 5/5 rows back at `CONSISTENCY ALL`; StatefulSets recreated by the operator; repair on 3 nodes |
-| Step 5 again on Kasten `9.0.11` with `restorePrehook` | 8 tests, all 5/5 rows back — see [Restore tests on Kasten 9.0.11](#restore-tests-on-kasten-9011) |
+| Step 5 again on Kasten `9.0.11` with `restorePrehook` | 9 tests, all 5/5 rows back — see [Restore tests on Kasten 9.0.11](#restore-tests-on-kasten-9011) |
 | Backup with one node unable to flush | Prehook failed, backup `Failed`, **no restore point created** |
 | [Consistency under heavy load](consistency-perf-test/), run 1 (1 GB heap) | 2,184,195 rows acknowledged before the backup; **0 missing, 0 corrupt** after restore |
 | [Consistency under heavy load](consistency-perf-test/), run 3 (2 GB heap) | 2,458,025 rows acknowledged before the backup; **0 missing, 0 corrupt** after restore; 0 holes among the 1.39 million rows written during the backup |
