@@ -258,6 +258,14 @@ documentation's logical backup examples — and, on OpenShift `DeploymentConfigs
 > and [Phase Lifecycle → Per-Resource Backup Processing](https://docs.kasten.io/latest/kanister/reference/phase-lifecycle#per-resource-backup-processing)
 > (step 4a `backupPrehook` → step 4b snapshots/`backup` → step 4c `backupPosthook`, which always runs).
 
+> **A retried `backupPrehook` can produce a restore point that cannot be restored.** Observed on
+> `9.0.11`: when `backupPrehook` fails, Kasten retries it about 30 s later. The retry kept the PVC
+> specs chosen at the first attempt, but snapshotted the PVCs that matched the policy filter at
+> the retry. A hook that changed the label used by the filter and then failed produced restore
+> points with the spec of one PVC and the snapshot of another; their restore never finished
+> (`volume "pvc-…" already bound to a different claim`). **Never change, in `backupPrehook`, what
+> the policy filter selects.** See [psmdb-percona-operator-example](psmdb-percona-operator-example/).
+
 ### Reserved Action Names — Restore
 
 | Action | When Kasten calls it | Typical use |
@@ -317,6 +325,13 @@ and the [phase lifecycle](https://docs.kasten.io/latest/kanister/reference/phase
   in a row worked with a hook that only waits for garbage collection (see
   [cnpg-example](cnpg-example/)). See
   [mariadb-community-operator-standalone-example](mariadb-community-operator-standalone-example/).
+- **A missing `ownerReference` can also switch the backup hooks off, with no error.** Observed on
+  `9.0.11` with the Percona MongoDB operator `1.22.0`, blueprint bound to the CR: after a Kasten
+  restore, the restored StatefulSet had no owner, and the next backups were `Complete` without
+  running `backupPrehook` or `backupPosthook` (no lock). The executor log showed the StatefulSet,
+  not the CR, as the backup subject. Putting the `ownerReference` back on the StatefulSet made the
+  hooks run again. After a restore, run a backup and check that its hooks ran. See
+  [psmdb-percona-operator-example](psmdb-percona-operator-example/).
 - It uses the `timeout.blueprintResourceHooks` timeout (20 minutes by default).
 
 > **Any action name other than the recognized ones above is silently ignored by Kasten.**

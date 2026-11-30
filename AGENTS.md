@@ -454,7 +454,12 @@ The rules:
    garbage collection passes the first restore (the objects were created by the operator) and
    times out on the second (they were created by Kasten). Delete what the CR used to own by
    label, scoped to the bound resource, instead of waiting for the owner to take it away.
-6. **Keep the manual steps in the README for older Kasten versions**, marked *"only on Kasten
+6. **After a restore, run a backup and check that its hooks ran.** A StatefulSet that Kasten
+   restored without its `ownerReference` can make Kasten stop calling the blueprint bound to the
+   CR: the next backup is `Complete`, with no quiesce. Observed on `9.0.11` with the Percona
+   MongoDB operator. If it happens, put the `ownerReference` back in `restorePosthook`, or leave
+   the operator-owned StatefulSets out of the backup so that the operator recreates them.
+7. **Keep the manual steps in the README for older Kasten versions**, marked *"only on Kasten
    before 9.0.10"*. An older Kasten ignores the action, so adding it does not break the blueprint
    there. Re-run Steps 2–5 on 9.0.10+ and update the versions table: an untested hook is not a
    removed manual step.
