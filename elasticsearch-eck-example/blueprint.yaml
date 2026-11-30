@@ -186,8 +186,12 @@ actions:
 
   restorePosthook:
     # Called by Kasten AFTER PVC restore.
-    # Phase 1 (KubeTask, kasten-io): Remove the ECK pause annotation so ECK resumes
-    #   reconciliation and scales Elasticsearch back to the desired replica count.
+    # Phase 1 (KubeTask, kasten-io): Put back the ownerReference to the Elasticsearch CR on
+    #   the cluster's StatefulSets, Services and PodDisruptionBudgets. Objects restored by
+    #   Kasten have no ownerReference, and ECK does not add it back. Without it, Kasten finds
+    #   the StatefulSet (not the CR) as the owner of the pods and PVCs, so the next backups
+    #   do not call this blueprint: no native snapshot is taken. Then remove the ECK pause
+    #   annotation so ECK resumes reconciliation.
     # Phase 2 (WaitV2): Wait for the Elasticsearch cluster to be healthy again.
     # Phase 3 (KubeTask, app namespace): Register the snapshot repository (idempotent),
     #   close existing user indices (so ES can overwrite them), and run an ES native
@@ -209,6 +213,20 @@ actions:
               NAME="{{ .Object.metadata.name }}"
 
               echo "=== Elasticsearch restore posthook phase 1: resuming ECK ==="
+
+              # Put back the ownerReference that ECK set when it created these objects.
+              # Only objects with no ownerReference at all are patched (idempotent).
+              SEL="elasticsearch.k8s.elastic.co/cluster-name=${NAME}"
+              CR_UID=$(kubectl get elasticsearches.elasticsearch.k8s.elastic.co "${NAME}" \
+                -n "${NS}" -o jsonpath='{.metadata.uid}')
+              [ -n "${CR_UID}" ] || { echo "ERROR: cannot read the UID of ${NAME}"; exit 1; }
+              OWNER="{\"metadata\":{\"ownerReferences\":[{\"apiVersion\":\"elasticsearch.k8s.elastic.co/v1\",\"kind\":\"Elasticsearch\",\"name\":\"${NAME}\",\"uid\":\"${CR_UID}\",\"controller\":true,\"blockOwnerDeletion\":true}]}}"
+              for OBJ in $(kubectl get statefulset,service,poddisruptionbudget -n "${NS}" -l "${SEL}" -o name); do
+                if [ -z "$(kubectl get "${OBJ}" -n "${NS}" -o jsonpath='{.metadata.ownerReferences}')" ]; then
+                  kubectl patch "${OBJ}" -n "${NS}" --type=merge -p "${OWNER}" >/dev/null
+                  echo "Owner reference set on ${OBJ} -> Elasticsearch/${NAME}"
+                fi
+              done
 
               # Remove the pause annotation so ECK resumes reconciliation.
               # ECK will scale StatefulSets back to the count defined in the CR.

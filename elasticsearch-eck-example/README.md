@@ -74,7 +74,10 @@ the appropriate class for your environment.
    is left, so no pod holds the old PVCs when Kasten replaces them (see
    [Preparation before a restore](#preparation-before-a-restore) below).
 5. Kasten restores all PVC contents from backup.
-6. `restorePosthook`: Resumes ECK reconciliation; waits for Elasticsearch to be healthy; registers
+6. `restorePosthook`: Puts back the ownerReference from the StatefulSets, Services and
+   PodDisruptionBudgets to the Elasticsearch CR (Kasten restores them without it; see
+   [After a restore: the owner of the StatefulSet](#after-a-restore-the-owner-of-the-statefulset));
+   resumes ECK reconciliation; waits for Elasticsearch to be healthy; registers
    the snapshot repository on the restored repo PVC; closes existing indices; runs
    `_snapshot/_restore` from the ES native snapshot; waits for restore completion. Using the ES
    native restore (not just the CSI-restored data PVC) is preferred because ES guarantees
@@ -89,7 +92,7 @@ the appropriate class for your environment.
 | `backupPrehook` | Registers the filesystem snapshot repository at `/mnt/snapshot-repo`; deletes the previous `kasten-snapshot` for idempotency; takes a new Elasticsearch native snapshot and waits for completion |
 | `backupPosthook` | Logs the final snapshot status after Kasten has taken CSI snapshots of all PVCs |
 | `restorePrehook` | (Kasten 9.0.10+, in-place restore only.) Sets `common.k8s.elastic.co/pause=true` on the Elasticsearch CR; scales the cluster's StatefulSets to 0; waits up to 5 minutes for all Elasticsearch pods to be deleted, and fails if they are not |
-| `restorePosthook` | Removes the pause annotation to resume ECK reconciliation; waits for the cluster to reach green or yellow health; registers the snapshot repository on the restored repo PVC; closes existing indices; runs ES native restore from `kasten-snapshot`; waits for completion |
+| `restorePosthook` | Sets the ownerReference to the Elasticsearch CR again on the cluster's StatefulSets, Services and PodDisruptionBudgets that have none; removes the pause annotation to resume ECK reconciliation; waits for the cluster to reach green or yellow health; registers the snapshot repository on the restored repo PVC; closes existing indices; runs ES native restore from `kasten-snapshot`; waits for completion |
 
 ## Preparation before a restore
 
@@ -115,8 +118,43 @@ What happens next, as observed on Kasten `9.0.11`:
   there after Kasten restores the resources, so ECK stays paused until `restorePosthook`.
 - Kasten scales the StatefulSet back to the replica count of the restore point (3). The pods
   start on the restored PVCs, not on the old data, because the old PVCs are already gone.
-- `restorePosthook` removes the pause annotation, so ECK manages the cluster again, then runs
-  the native Elasticsearch restore.
+- `restorePosthook` puts back the ownerReference on the StatefulSet (see the next section),
+  removes the pause annotation, so ECK manages the cluster again, then runs the native
+  Elasticsearch restore.
+
+### After a restore: the owner of the StatefulSet
+
+When ECK creates the StatefulSet, the Services and the PodDisruptionBudget, it sets the
+Elasticsearch CR as their owner (`metadata.ownerReferences`). After an in-place restore on Kasten
+`9.0.11`, these objects keep their UID but **have no owner any more**, and ECK does not set it
+again.
+
+This breaks the **next backup, without any error**. Kasten finds which blueprint to run by
+following the owners of the pods: pod → StatefulSet → Elasticsearch CR, and the BlueprintBinding
+matches the CR. Without the owner, the chain stops at the StatefulSet, which no binding matches.
+Kasten still snapshots the PVCs and the backup is `Complete`, but `backupPrehook` does not run.
+No new native snapshot is taken, so the repository PVC still holds the **previous**
+`kasten-snapshot`: a restore from that backup brings back older data than the backup date.
+
+So `restorePosthook` sets the owner again on every StatefulSet, Service and PodDisruptionBudget
+of the cluster (label `elasticsearch.k8s.elastic.co/cluster-name=<name>`) that has none, with
+the same values ECK uses (`controller: true`, `blockOwnerDeletion: true`). It does not change an
+object that already has an owner.
+
+If you restored with a version of this blueprint that did not do this, set the owner by hand
+before the next backup (replace the namespace and the name):
+
+```bash
+NS=elasticsearch-test; NAME=elasticsearch-sample
+UID_=$(kubectl get elasticsearch "${NAME}" -n "${NS}" -o jsonpath='{.metadata.uid}')
+for OBJ in $(kubectl get statefulset,service,poddisruptionbudget -n "${NS}" \
+    -l "elasticsearch.k8s.elastic.co/cluster-name=${NAME}" -o name); do
+  kubectl patch "${OBJ}" -n "${NS}" --type=merge -p "{\"metadata\":{\"ownerReferences\":[{\"apiVersion\":\"elasticsearch.k8s.elastic.co/v1\",\"kind\":\"Elasticsearch\",\"name\":\"${NAME}\",\"uid\":\"${UID_}\",\"controller\":true,\"blockOwnerDeletion\":true}]}}"
+done
+```
+
+**Check every backup**: the `kanister-svc` log must show `Snapshot state  : SUCCESS` for each
+backup. A `Complete` backup without this line has no new native snapshot.
 
 **The hook runs only when the Elasticsearch CR exists in the target namespace.** After the
 namespace was deleted, or for a restore into another namespace, Kasten does not call it. There
@@ -414,22 +452,41 @@ What the namespace looked like during restore 1 (sampled every 2 s):
 | 23:47:22 | `true` | 3 (set by Kasten) | 3 starting | restored |
 | 23:48:37 | none (posthook) | 3 | 3 Running | restored |
 
-**The StatefulSet loses its owner after a Kasten restore.** After the first in-place restore, the
-StatefulSet `elasticsearch-sample-es-default` and the Services keep their UID but have no
-`ownerReferences` any more (before the restore, the Elasticsearch CR was their owner), and ECK
-does not add it back. The data PVCs do have the CR as owner again. Two consequences:
+Restores 1 to 5 were run with a first version of `restorePosthook` that did not set the owner
+again. They showed that the StatefulSet loses its owner (see
+[After a restore: the owner of the StatefulSet](#after-a-restore-the-owner-of-the-statefulset)).
+The `restorePrehook` does not depend on the owner (it finds the StatefulSets by label and waits
+for the pods, which the StatefulSet still owns), so restores 4 and 5, one after the other, both
+worked. A side effect: if you delete the Elasticsearch CR while the StatefulSet has no owner,
+Kubernetes does not delete the StatefulSet and the Services, and the pods keep running (observed
+before restore 3).
 
-- The `restorePrehook` does not depend on the owner: it finds the StatefulSets by the label
-  `elasticsearch.k8s.elastic.co/cluster-name` and waits for the pods, which the StatefulSet
-  still owns. Restores 4 and 5, one after the other, both worked.
-- If you delete the Elasticsearch CR after a Kasten restore, Kubernetes no longer deletes the
-  StatefulSet and the Services, and the pods keep running (observed before restore 3). Delete
-  them yourself:
+**Backup after a restore.** Each line is a new deployment; every restore is in place, with no
+manual step. "Hooks" means the `kanister-svc` log shows `backupPrehook` with
+`Snapshot state  : SUCCESS` and `backupPosthook`.
 
-  ```bash
-  kubectl delete statefulset,service -n elasticsearch-test \
-    -l elasticsearch.k8s.elastic.co/cluster-name=elasticsearch-sample
-  ```
+| Sequence | Blueprint | Result |
+|---|---|---|
+| backup → restore → backup | first version (no owner fix) | Both backups `Complete`. First backup: hooks ran. **Second backup: no hook ran, no native snapshot**, no error. StatefulSet and Services: no owner |
+| backup → restore → backup → restore → backup | this version | All `Complete`. Hooks ran at **every** backup. After each restore, `restorePosthook` set the owner on the StatefulSet and the 4 Services. The second restore used the backup taken after the first restore. Data back and cluster green after each restore. Restores: 3 min 20 s and 3 min 21 s |
+
+Key lines from the `kanister-svc` log, first restore of the second sequence (UTC):
+
+```
+01:47:00 Owner reference set on statefulset.apps/elasticsearch-sample-es-default -> Elasticsearch/elasticsearch-sample
+01:47:00 Owner reference set on service/elasticsearch-sample-es-http -> Elasticsearch/elasticsearch-sample
+01:47:00 ECK reconciliation resumed for elasticsearch-sample
+01:47:34 === Elasticsearch backup prehook: taking native snapshot ===      (next backup)
+01:47:34 Snapshot state  : SUCCESS
+```
+
+If you delete the Elasticsearch CR after a restore made with the first version, delete what is
+left yourself:
+
+```bash
+kubectl delete statefulset,service -n elasticsearch-test \
+  -l elasticsearch.k8s.elastic.co/cluster-name=elasticsearch-sample
+```
 
 Not tested: a restore after deleting the namespace, a restore into another namespace, and a
 hook that times out (pods that do not stop within 5 minutes).

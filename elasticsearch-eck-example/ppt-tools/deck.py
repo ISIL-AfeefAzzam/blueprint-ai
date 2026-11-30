@@ -118,14 +118,16 @@ d.flow(
          "No pod holds the old PVCs.\nKasten then scales the\nStatefulSet back to 3:\n"
          "pods start on restored data"),
         ('loop_left', "restorePosthook",
-         "Removes the pause\nannotation, waits for\ngreen or yellow health"),
+         "Sets the CR as owner of\nthe StatefulSet again,\nremoves the pause\nannotation, waits for health"),
         ('file_list', "NATIVE ES RESTORE",
          "Closes the indices and\nrestores them from\nkasten-snapshot"),
     ],
     note=("The hook runs only when the CR exists in the target namespace.",
           "After a namespace loss, or for a restore into another namespace, Kasten does "
-          "not call it, and there is nothing to prepare: no pod uses the old PVCs. If a "
-          "restore fails after the hook ran, remove the pause annotation by hand."))
+          "not call it, and there is nothing to prepare: no pod uses the old PVCs. Kasten "
+          "restores the StatefulSet without its owner; without the owner, the next backup "
+          "skips this blueprint and takes no native snapshot, so the posthook sets it "
+          "back."))
 
 d.table_slide(
     "Versions and blueprint actions",
@@ -144,13 +146,14 @@ d.table_slide(
          "on the CR; scales the cluster's StatefulSets to 0; waits up to 5 minutes for "
          "all Elasticsearch pods to be deleted, and fails if they are not."),
         ("restorePosthook",
-         "Removes the pause annotation to resume ECK reconciliation; waits for the "
+         "Sets the CR as owner again on the StatefulSets, Services and PDBs (Kasten "
+         "restores them without one); removes the pause annotation to resume ECK reconciliation; waits for the "
          "cluster to reach green or yellow health; registers the repository on the "
          "restored repo PVC; closes existing indices; runs the native ES restore from "
          "kasten-snapshot and waits for completion."),
     ],
     col_widths=[2.8, 9.5],
-    row_heights=[0.5, 0.95, 0.55, 0.95, 1.25],
+    row_heights=[0.5, 0.9, 0.5, 0.9, 1.4],
     body_size=10.5,
     cards=[
         ('file_list', "TESTED VERSIONS", [
