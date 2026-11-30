@@ -1,0 +1,34 @@
+# On-demand backup policy for the psmdb-test namespace.
+# Replace s3-rph with a Location profile on your cluster.
+#
+# The filter keeps only ONE mongod PVC: the one with the label
+# blueprint-ai/psmdb-backup-member=true, which is the member that backupPrehook
+# quiesces. Every other PVC with app.kubernetes.io/component=mongod is excluded.
+# PVCs of other applications in the namespace (without that component label) are
+# not affected.
+apiVersion: config.kio.kasten.io/v1alpha1
+kind: Policy
+metadata:
+  name: psmdb-percona-operator-example
+  namespace: kasten-io
+spec:
+  frequency: '@onDemand'
+  selector:
+    matchExpressions:
+      - key: k10.kasten.io/appNamespace
+        operator: In
+        values: [psmdb-test]
+  actions:
+    - action: backup
+      backupParameters:
+        profile: {name: s3-rph, namespace: kasten-io}
+        filters:
+          excludeResources:
+            - resource: persistentvolumeclaims
+              matchExpressions:
+                - key: app.kubernetes.io/component
+                  operator: In
+                  values: [mongod]
+                - key: blueprint-ai/psmdb-backup-member
+                  operator: NotIn
+                  values: ["true"]

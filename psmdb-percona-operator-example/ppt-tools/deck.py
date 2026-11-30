@@ -20,7 +20,7 @@ d.agenda([
     "When it is genuinely necessary",
     "The pattern: fence and quiesce a secondary",
     "Blueprint actions",
-    "Restore, and why only one PVC is used",
+    "Restore without manual steps, and why only one PVC is kept",
 ])
 
 d.hero(
@@ -67,73 +67,77 @@ d.hero(
 
 d.flow(
     "Pattern 1 — fence and quiesce a secondary",
-    "Writes continue on the primary throughout: zero primary impact",
+    "Writes continue on the primary: no impact, except a short election after a failover",
     [
-        ('scan_target', "PICK A SECONDARY",
-         "backupPrehook clears stale\nlabels and chooses a\nsecondary, highest ordinal\n"
-         "first"),
+        ('scan_target', "ONE BACKUP MEMBER",
+         "Its PVC carries the label\nblueprint-ai/psmdb-backup-\nmember. The policy excludes\n"
+         "the other mongod PVCs"),
         ('lock_security', "db.fsyncLock()",
-         "Flushes all pending writes\nto disk and halts new I/O, so\nthe volume image "
-         "needs no\njournal replay at all"),
-        ('shield_check', "KASTEN SNAPSHOTS ALL THREE PVCs",
-         "The quiesced secondary is\nthe clean anchor; the other\ntwo are captured "
-         "alongside it"),
+         "backupPrehook checks the\nmember is a secondary, then\nflushes all writes and "
+         "blocks\nnew ones"),
+        ('shield_check', "KASTEN SNAPSHOTS ONE PVC",
+         "The restore point holds only\nthe clean copy. The unlocked\nmembers are never "
+         "captured"),
         ('lock_unlock', "db.fsyncUnlock()",
-         "backupPosthook finds the\nlabelled pod, unlocks it and\nremoves the label"),
+         "backupPosthook unlocks, then\nkeeps the label on a\nsecondary for the "
+         "next backup"),
     ],
-    note=("Why this is safe on any storage backend.",
-          "fsyncLock() produces a volume image that is already consistent, rather than "
-          "one that becomes consistent after replay. Because no replay is needed, it "
-          "does not matter whether the snapshot's blocks all came from the same instant "
-          "— which is precisely the guarantee a fuzzy snapshot cannot give you."))
+    note=("Why the label is set before the backup, not during it.",
+          "Kasten chooses the PVCs to snapshot before backupPrehook runs (tested on 9.0.11: "
+          "a label moved inside the hook was ignored, and a retried hook mixed the PVC spec "
+          "of one member with the snapshot of another). So the label moves only after a "
+          "successful backup or a restore. After a failover, the hook steps the labelled "
+          "primary down (a short election) and locks it."))
 
 d.table_slide(
     "Versions and blueprint actions",
-    "The quiesced PVC name travels as a restore-point artifact, not as a label lookup",
-    ["Action", "Function", "What it does"],
+    "All four actions are KubeTasks in kasten-io with kasten-tools:9.0.11",
+    ["Action", "What it does"],
     [
-        ("backupPrehook", "KubeTask",
-         "Removes stale kasten.io/psmdb-quiesced labels, picks a secondary (highest "
-         "ordinal first), calls db.fsyncLock(), labels the pod and the PVC, and emits "
-         "the quiesced PVC name as a restore-point artifact."),
-        ("backupPosthook", "KubeTask",
-         "Finds the labelled pod, calls db.fsyncUnlock(), and removes the pod label."),
+        ("backupPrehook",
+         "Finds the labelled PVC (fails if not exactly one). Primary: rs.stepDown() first. "
+         "db.fsyncLock(), emits the PVC name as an artifact. Never moves the label."),
+        ("backupPosthook",
+         "db.fsyncUnlock(), then keeps or moves the label to a secondary."),
+        ("restorePrehook",
+         "Deletes the CR, then the StatefulSet and all mongod PVCs by label. Waits up to "
+         "600 s. Kasten 9.0.10+, in-place restore only."),
+        ("restorePosthook",
+         "Puts the StatefulSet owner reference back, waits for a primary and a secondary, "
+         "labels a secondary."),
     ],
-    col_widths=[2.4, 1.9, 8.0],
-    row_heights=[0.5, 1.3, 0.75],
+    col_widths=[2.4, 9.9],
+    row_heights=[0.5, 0.8, 0.55, 0.8, 0.8],
     cards=[
         ('file_list', "TESTED VERSIONS", [
-            "Kubernetes 1.32.9 on EKS, Kasten 8.5.4, with the Percona Operator for "
-            "MongoDB. The blueprint targets unsharded replica sets — for a sharded "
-            "cluster see psmdb-percona-operator-pbm-example, which delegates "
-            "cross-shard consistency to pbm."]),
-        ('shield_check', "THREE SNAPSHOTS, ONE RESTORE SOURCE", [
-            "Kasten snapshots every PVC it discovers, so all three are in the restore "
-            "point. Only the quiesced secondary's PVC is authoritative: the "
-            "RestoreAction excludes the other two by name, so fuzzy-snapshot data "
-            "cannot contaminate the cluster. The operator then creates fresh empty PVCs "
-            "for the excluded members and they resync."]),
+            "EKS 1.33, Kasten 9.0.11, PSMDB operator 1.22.0, Percona Server for MongoDB "
+            "8.0.19-7. First developed on Kasten 8.5.4. Unsharded replica sets only — for "
+            "a sharded cluster see psmdb-percona-operator-pbm-example."]),
+        ('error_warning', "THE OWNER REFERENCE", [
+            "Kasten restores the StatefulSet without its owner reference, and the operator "
+            "does not add it back. Without it, Kasten stopped calling the blueprint bound to "
+            "the CR: the next backup succeeded with no fsyncLock. restorePosthook fixes it."]),
     ])
 
 d.split_dark(
     "Restore",
-    "Clear the ground.\n", "Restore one volume.",
+    "Nothing by hand.\n", "One volume comes back.",
     [
-        ("01", "DELETE THE CLUSTER CR AND ITS PVCs",
-         "Deleting the PSMDB cluster CR stops all pods and stops the operator "
-         "reconciling. Then delete every PVC for the cluster."),
-        ("02", "RESTORE, EXCLUDING THE OTHER PVCs",
-         "Trigger a RestoreAction that excludes the non-quiesced PVCs by name, so only "
-         "the quiesced secondary's volume is restored."),
-        ("03", "LET THE OPERATOR REBUILD THE REST",
-         "The operator, restored alongside the CR, creates fresh empty PVCs for the "
-         "excluded members. They resync from the restored member through normal replica "
-         "set replication."),
+        ("01", "restorePrehook CLEARS THE GROUND",
+         "Deletes the PSMDB CR (the operator stops the pods), then the StatefulSet and all "
+         "mongod PVCs by label. Labels, not garbage collection: restored objects have no "
+         "owner."),
+        ("02", "KASTEN RESTORES ONE PVC",
+         "The restore point holds only the quiesced member. The operator starts the replica "
+         "set; the other members get new empty PVCs and copy the data (initial sync)."),
+        ("03", "restorePosthook PREPARES THE NEXT BACKUP",
+         "Puts the owner reference back on the StatefulSet and labels a secondary as the "
+         "next backup member."),
     ],
-    left_body="All three steps are manual and must happen before the RestoreAction. "
-              "This is the usual shape for an operator-managed database: the operator "
-              "and Kasten both believe they own the volumes, so the operator has to be "
-              "stood down first.")
+    left_body="Tested twice in a row in place on Kasten 9.0.11: about 2.5 minutes each, "
+              "data back on all three members. Still manual: the old steps on Kasten before "
+              "9.0.10, and a name filter for restore points taken by the previous version "
+              "(three PVCs) — a hook cannot change the filters of a restore.")
 
 d.ending("CHECK YOUR STORAGE BEFORE YOU DEPLOY THIS",
          "On crash-consistent storage the right answer is no blueprint at all.\n"
