@@ -312,6 +312,11 @@ and the [phase lifecycle](https://docs.kasten.io/latest/kanister/reference/phase
   (`kubectl delete --ignore-not-found`, `kubectl patch` to a fixed value, and so on).
 - **Kasten reads `restorePrehook` from the live blueprint**, not from the blueprint saved in the
   restore point. A restore point taken before you added the action still gets it.
+  `restorePosthook` is different: the
+  [phase lifecycle](https://docs.kasten.io/latest/kanister/reference/phase-lifecycle#per-resource-restore-processing)
+  says it runs *"if the blueprint saved in the restore point defines this action"*. A fix to
+  `restorePosthook` therefore only applies to restore points taken after you changed the blueprint
+  (not tested).
 - **Kasten restores the resource specs after the hook.** A replica count or a `paused: true` set by
   the hook is overwritten when Kasten restores that resource from the restore point. Something the
   hook changes on a resource that is **not** in the restore point (for example, an operator in
@@ -330,7 +335,8 @@ and the [phase lifecycle](https://docs.kasten.io/latest/kanister/reference/phase
   restore, the restored StatefulSet had no owner, and the next backups were `Complete` without
   running `backupPrehook` or `backupPosthook` (no lock). The executor log showed the StatefulSet,
   not the CR, as the backup subject. Putting the `ownerReference` back on the StatefulSet made the
-  hooks run again. The same happened with mariadb-operator `25.10.4`. After a restore, run a
+  hooks run again. The same happened with mariadb-operator `25.10.4` and with ECK `2.16.1`. With ECK it is worse
+  than a missing quiesce: no new native snapshot is taken, so that restore point holds older data. After a restore, run a
   backup and check that its hooks ran. See
   [psmdb-percona-operator-example](psmdb-percona-operator-example/) and
   [mariadb-community-operator-standalone-example](mariadb-community-operator-standalone-example/),
