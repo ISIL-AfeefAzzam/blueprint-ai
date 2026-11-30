@@ -21,6 +21,16 @@ spec:
           excludeResources:
             - matchLabels:
                 kasten-enterprisedb.io/excluded: "true"
+    # The local snapshots live in the application namespace (VolumeSnapshot, Delete policy):
+    # they are lost with the namespace. The export is what survives a namespace loss.
+    - action: export
+      exportParameters:
+        frequency: "@onDemand"
+        profile:
+          name: <LOCATION_PROFILE>
+          namespace: kasten-io
+        exportData:
+          enabled: true
   selector:
     matchExpressions:
       - key: k10.kasten.io/appNamespace

@@ -20,6 +20,7 @@ d.agenda([
     "The Kasten add-on, and what it publishes",
     "Cold backup: why it beats pausing WAL replay",
     "Blueprint actions",
+    "Restore: no manual step",
     "What this does not give you",
 ])
 
@@ -112,9 +113,29 @@ d.table_slide(
             "produces no error from the operator — just an unprotected cluster."]),
     ])
 
+d.split_dark(
+    "Restore",
+    "No manual step.\n", "The operator rebuilds.",
+    [
+        ("01", "restorePrehook DELETES THE CLUSTER",
+         "Kasten calls it only for an in-place restore, when the Cluster exists. It "
+         "deletes the Cluster, then any pod or PVC of that cluster still there, and "
+         "waits until all are gone. On Kasten before 9.0.10, delete the Cluster by hand."),
+        ("02", "KASTEN RESTORES, EDB PROMOTES",
+         "Kasten restores the two PVCs of the fenced instance and recreates the "
+         "Cluster. The operator finds a PVC that already holds a cleanly shut-down "
+         "data directory and promotes it to primary. No initdb runs."),
+        ("03", "A FRESH REPLICA FOLLOWS",
+         "The operator builds a new replica by streaming replication. restorePosthook "
+         "removes any fencing annotation and waits for a ready instance."),
+    ],
+    left_body="After a namespace loss there is no Cluster, so Kasten does not call the "
+              "hook, and nothing needs preparing. Restore from the exported restore "
+              "point: the local snapshots are deleted with the namespace.")
+
 d.table_slide(
     "Versions and blueprint actions",
-    "Three actions, all reading the operator's own marks",
+    "Four actions, all reading the operator's own marks",
     ["Action", "What it does"],
     [
         ("backupPrehook",
@@ -126,19 +147,22 @@ d.table_slide(
          "Runs the operator's post-backup command to unfence the instance, waits up to "
          "a minute for the operator to drop it from the fence list, and removes it by "
          "hand if it is still there."),
+        ("restorePrehook",
+         "In-place restore only. Deletes the Cluster, then its leftover pods and PVCs "
+         "by label, and waits until all are gone (fails after 10 minutes)."),
         ("restorePosthook",
          "Removes the fencing annotation from the restored Cluster if it carries one, "
          "then waits for the cluster to report a ready instance."),
     ],
     col_widths=[2.7, 9.6],
-    row_heights=[0.5, 1.5, 1.05, 0.8],
+    row_heights=[0.5, 1.2, 0.8, 0.6, 0.6],
     body_size=10.5,
     cards=[
         ('file_list', "TESTED VERSIONS", [
-            "Kubernetes 1.31.6 on OpenShift 4.18.6, Kasten 9.0.5, EDB operator CSV "
-            "cloud-native-postgresql.v1.25.9 (certified), operator image actually run "
-            "quay.io/enterprisedb/cloud-native-postgresql:1.25.4, PostgreSQL 16.10, "
-            "tool image kasten-tools:9.0.5, storage class managed-csi on Azure Disk CSI."]),
+            "EKS 1.33, Kasten 9.0.11, EDB operator 1.25.4 from the public manifest "
+            "(quay.io/enterprisedb image), PostgreSQL 16.10, tool image "
+            "kasten-tools:9.0.11, storage class ebs-sc on AWS EBS CSI. First developed "
+            "on OpenShift 4.18.6 with Kasten 9.0.5."]),
         ('close_circle', "NO POINT-IN-TIME RECOVERY", [
             "You restore to a restore point, and nothing finer. The add-on captures no "
             "WAL archive, so your recovery point objective is simply your policy "

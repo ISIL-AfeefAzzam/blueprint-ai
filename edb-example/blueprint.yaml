@@ -17,7 +17,7 @@ actions:
         name: fenceElectedInstance
         args:
           namespace: kasten-io
-          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.5
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
           command:
             - bash
             - -o
@@ -129,7 +129,7 @@ actions:
         name: unfenceElectedInstance
         args:
           namespace: kasten-io
-          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.5
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
           command:
             - bash
             - -o
@@ -192,6 +192,60 @@ actions:
               echo "Instance ${POD} unfenced"
 
   # ---------------------------------------------------------------------------------------
+  # restorePrehook — tested on Kasten 9.0.11. Kasten calls it only for an in-place restore,
+  # when the bound Cluster CR still exists in the target namespace. It deletes the Cluster,
+  # then the pods and PVCs of that cluster, and waits until all are gone, so that Kasten
+  # restores into an empty namespace. Idempotent: a retry finds nothing to delete.
+  # ---------------------------------------------------------------------------------------
+  restorePrehook:
+    phases:
+      - func: KubeTask
+        name: deleteClusterAndWait
+        args:
+          namespace: kasten-io
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
+          command:
+            - bash
+            - -o
+            - errexit
+            - -o
+            - pipefail
+            - -c
+            - |
+              NS="{{ .Object.metadata.namespace }}"
+              CLUSTER="{{ .Object.metadata.name }}"
+              EDB_CLUSTER="clusters.postgresql.k8s.enterprisedb.io"
+              SELECTOR="k8s.enterprisedb.io/cluster=${CLUSTER}"
+              TIMEOUT=600   # seconds; well under the 20 min hook timeout
+
+              echo "Deleting EDB Cluster ${NS}/${CLUSTER} before the restore"
+              kubectl delete "$EDB_CLUSTER" "$CLUSTER" -n "$NS" --ignore-not-found --wait=false
+
+              # The operator normally deletes the pods and PVCs with the Cluster (they carry an
+              # ownerReference). A PVC that Kasten restored may not carry one, so the hook also
+              # deletes them by label, once the Cluster is gone and the operator cannot recreate
+              # them. The selector names this cluster only: other clusters in the namespace stay.
+              START=$(date +%s)
+              while true; do
+                CR=$(kubectl get "$EDB_CLUSTER" "$CLUSTER" -n "$NS" --ignore-not-found -o name)
+                PODS=$(kubectl get pods -n "$NS" -l "$SELECTOR" -o name)
+                PVCS=$(kubectl get pvc -n "$NS" -l "$SELECTOR" -o name)
+                if [ -z "$CR" ] && [ -z "$PODS" ] && [ -z "$PVCS" ]; then
+                  echo "Cluster ${CLUSTER}: CR, pods and PVCs are gone after $(( $(date +%s) - START ))s"
+                  exit 0
+                fi
+                if [ -z "$CR" ] && { [ -n "$PODS" ] || [ -n "$PVCS" ]; }; then
+                  kubectl delete pods,pvc -n "$NS" -l "$SELECTOR" --ignore-not-found --wait=false >/dev/null
+                fi
+                if [ $(( $(date +%s) - START )) -ge "$TIMEOUT" ]; then
+                  echo "Timeout after ${TIMEOUT}s: still present:" $CR $PODS $PVCS >&2
+                  exit 1
+                fi
+                echo "Waiting: remaining" $CR $PODS $PVCS
+                sleep 5
+              done
+
+  # ---------------------------------------------------------------------------------------
   # restorePosthook — a restore point is taken while an instance is fenced, so the restored
   # Cluster comes back carrying the fencing annotation and would never start.
   # ---------------------------------------------------------------------------------------
@@ -201,7 +255,7 @@ actions:
         name: clearFencingAndWaitReady
         args:
           namespace: kasten-io
-          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.5
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
           command:
             - bash
             - -o

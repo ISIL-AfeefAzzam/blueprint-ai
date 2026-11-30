@@ -3,6 +3,13 @@ kind: Blueprint
 metadata:
   name: psmdb-blueprint
   namespace: kasten-io
+# The backup member is the replica set member whose PVC carries the label
+#   blueprint-ai/psmdb-backup-member=true
+# The policy (policy.yaml) excludes every other mongod PVC, so the restore point holds
+# only the PVC of the member that backupPrehook quiesces. The label must be on the PVC
+# BEFORE the backup starts: Kasten selects the PVCs before backupPrehook runs. So the
+# label is moved by backupPosthook and restorePosthook (for the next backup), never by
+# backupPrehook for the current one.
 actions:
 
   backupPrehook:
@@ -15,7 +22,7 @@ actions:
       name: quiesceSecondary
       args:
         namespace: kasten-io
-        image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:8.5.4
+        image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
         command:
         - bash
         - -o
@@ -26,69 +33,66 @@ actions:
         - |
           APP_NS="{{ .Object.metadata.namespace }}"
           CR_NAME="{{ .Object.metadata.name }}"
-          CRED_SECRET="${CR_NAME}-secrets"
-
-          CLUSTER_ADMIN_USER=$(kubectl get secret "${CRED_SECRET}" -n "${APP_NS}" \
+          LABEL="blueprint-ai/psmdb-backup-member"
+          SEL="app.kubernetes.io/instance=${CR_NAME},app.kubernetes.io/component=mongod"
+          U=$(kubectl get secret "${CR_NAME}-secrets" -n "${APP_NS}" \
             -o jsonpath='{.data.MONGODB_CLUSTER_ADMIN_USER}' | base64 -d)
-          CLUSTER_ADMIN_PASS=$(kubectl get secret "${CRED_SECRET}" -n "${APP_NS}" \
+          P=$(kubectl get secret "${CR_NAME}-secrets" -n "${APP_NS}" \
             -o jsonpath='{.data.MONGODB_CLUSTER_ADMIN_PASSWORD}' | base64 -d)
 
-          REPLSET=$(kubectl get psmdb "${CR_NAME}" -n "${APP_NS}" \
-            -o jsonpath='{.spec.replsets[0].name}')
-          REPLICAS=$(kubectl get psmdb "${CR_NAME}" -n "${APP_NS}" \
-            -o jsonpath='{.spec.replsets[0].size}')
-
-          # Remove any stale kasten.io/psmdb-quiesced label from a previous backup.
-          # Required: a failover between backups would leave the label on the old secondary.
-          for PVC in $(kubectl get pvc -n "${APP_NS}" \
-            -l "app.kubernetes.io/instance=${CR_NAME},kasten.io/psmdb-quiesced=true" \
-            -o jsonpath='{.items[*].metadata.name}'); do
-            kubectl label pvc "${PVC}" -n "${APP_NS}" kasten.io/psmdb-quiesced-
-            echo "Removed stale quiesced label from: ${PVC}"
-          done
-
-          # Iterate from the highest ordinal down — pick the first secondary found.
-          TARGET_POD=""
-          for (( i=REPLICAS-1; i>=0; i-- )); do
-            POD="${CR_NAME}-${REPLSET}-${i}"
-            ROLE=$(kubectl exec -n "${APP_NS}" "${POD}" -c mongod -- \
-              mongosh "mongodb://localhost:27017/admin" \
-              -u "${CLUSTER_ADMIN_USER}" -p "${CLUSTER_ADMIN_PASS}" \
-              --quiet --eval 'print(rs.isMaster().ismaster ? "primary" : "secondary")' \
-              2>/dev/null || echo "unknown")
-            echo "Pod ${POD}: ${ROLE}"
-            if [ "${ROLE}" = "secondary" ]; then
-              TARGET_POD="${POD}"
-              break
-            fi
-          done
-
-          if [ -z "${TARGET_POD}" ]; then
-            echo "ERROR: No secondary found in replica set ${REPLSET}"
+          role() {  # prints primary / secondary / unknown
+            kubectl exec -n "${APP_NS}" "$1" -c mongod -- \
+              mongosh "mongodb://localhost:27017/admin" -u "${U}" -p "${P}" --quiet \
+              --eval 'const h=db.hello(); print(h.isWritablePrimary ? "primary" : (h.secondary ? "secondary" : "unknown"))' \
+              2>/dev/null || echo "unknown"
+          }
+          # The labelled PVC is the only mongod PVC that the policy kept.
+          # Never move the label here. Kasten chose the PVCs before this hook, and when
+          # this hook fails it retries it with the PVC specs it already collected: a label
+          # moved now gives a restore point whose PVC spec and snapshot are two different
+          # members (seen on Kasten 9.0.11). Only backupPosthook (after a successful lock)
+          # and restorePosthook move the label.
+          mapfile -t LABELLED < <(kubectl get pvc -n "${APP_NS}" -l "${SEL},${LABEL}=true" \
+            -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
+          if [ "${#LABELLED[@]}" -ne 1 ]; then
+            echo "ERROR: ${#LABELLED[@]} PVC(s) carry ${LABEL}=true (expected 1). Nothing is locked."
+            echo "Label exactly one mongod PVC of a secondary, then run the backup again:"
+            echo "  kubectl label pvc -n ${APP_NS} -l ${SEL} ${LABEL}-"
+            echo "  kubectl label pvc -n ${APP_NS} mongod-data-<secondary pod> ${LABEL}=true"
+            exit 1
+          fi
+          QUIESCED_PVC="${LABELLED[0]}"
+          TARGET_POD="${QUIESCED_PVC#mongod-data-}"
+          ROLE=$(role "${TARGET_POD}")
+          echo "Backup member: ${TARGET_POD} (PVC ${QUIESCED_PVC}), role: ${ROLE}"
+          if [ "${ROLE}" = "primary" ]; then
+            # Usually a failover since the last backup. The policy already chose this
+            # PVC, so make this member a secondary: the replica set elects another
+            # primary (writes wait for the election, a few seconds).
+            echo "Backup member is the primary: rs.stepDown() before the lock"
+            kubectl exec -n "${APP_NS}" "${TARGET_POD}" -c mongod -- \
+              mongosh "mongodb://localhost:27017/admin" -u "${U}" -p "${P}" --quiet \
+              --eval 'rs.stepDown(120, 10)' >/dev/null || true
+            for _ in $(seq 30); do
+              ROLE=$(role "${TARGET_POD}")
+              [ "${ROLE}" = "secondary" ] && break
+              sleep 3
+            done
+            echo "Backup member ${TARGET_POD} after stepDown: ${ROLE}"
+          fi
+          if [ "${ROLE}" != "secondary" ]; then
+            echo "ERROR: ${TARGET_POD} is ${ROLE}, not a secondary. Nothing is locked."
             exit 1
           fi
 
-          QUIESCED_PVC="mongod-data-${TARGET_POD}"
-          echo "Quiescing secondary: ${TARGET_POD} (PVC: ${QUIESCED_PVC})"
-
-          # fsyncLock: flushes all pending writes to disk and halts new I/O.
-          # This guarantees a crash-free snapshot regardless of storage-level crash consistency.
+          # fsyncLock: flushes all pending writes to disk and blocks new writes on this member.
           kubectl exec -n "${APP_NS}" "${TARGET_POD}" -c mongod -- \
-            mongosh "mongodb://localhost:27017/admin" \
-            -u "${CLUSTER_ADMIN_USER}" -p "${CLUSTER_ADMIN_PASS}" \
-            --quiet \
+            mongosh "mongodb://localhost:27017/admin" -u "${U}" -p "${P}" --quiet \
             --eval 'print("fsyncLock lockCount:", db.fsyncLock().lockCount.toString())'
 
-          # Label the pod so backupPosthook can find it without re-querying MongoDB.
-          kubectl label pod "${TARGET_POD}" -n "${APP_NS}" \
-            kasten.io/psmdb-fsync-locked=true --overwrite
+          # backupPosthook finds the locked pod with this label.
+          kubectl label pod "${TARGET_POD}" -n "${APP_NS}" kasten.io/psmdb-fsync-locked=true --overwrite
 
-          # Label the PVC for visibility — note this label is set after PVC discovery,
-          # so it will NOT be present in the captured PVC spec in the restore point.
-          kubectl label pvc "${QUIESCED_PVC}" -n "${APP_NS}" \
-            kasten.io/psmdb-quiesced=true --overwrite
-
-          # Emit PVC name as a restore-point artifact — the authoritative restore identifier.
           kando output quiescedPVC "${QUIESCED_PVC}"
 
   backupPosthook:
@@ -97,7 +101,7 @@ actions:
       name: unquiesceSecondary
       args:
         namespace: kasten-io
-        image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:8.5.4
+        image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
         command:
         - bash
         - -o
@@ -108,29 +112,184 @@ actions:
         - |
           APP_NS="{{ .Object.metadata.namespace }}"
           CR_NAME="{{ .Object.metadata.name }}"
-          CRED_SECRET="${CR_NAME}-secrets"
-
-          CLUSTER_ADMIN_USER=$(kubectl get secret "${CRED_SECRET}" -n "${APP_NS}" \
+          LABEL="blueprint-ai/psmdb-backup-member"
+          SEL="app.kubernetes.io/instance=${CR_NAME},app.kubernetes.io/component=mongod"
+          U=$(kubectl get secret "${CR_NAME}-secrets" -n "${APP_NS}" \
             -o jsonpath='{.data.MONGODB_CLUSTER_ADMIN_USER}' | base64 -d)
-          CLUSTER_ADMIN_PASS=$(kubectl get secret "${CRED_SECRET}" -n "${APP_NS}" \
+          P=$(kubectl get secret "${CR_NAME}-secrets" -n "${APP_NS}" \
             -o jsonpath='{.data.MONGODB_CLUSTER_ADMIN_PASSWORD}' | base64 -d)
+          REPLSET=$(kubectl get psmdb "${CR_NAME}" -n "${APP_NS}" -o jsonpath='{.spec.replsets[0].name}')
+          REPLICAS=$(kubectl get psmdb "${CR_NAME}" -n "${APP_NS}" -o jsonpath='{.spec.replsets[0].size}')
 
-          # || true: jsonpath '{.items[0]}' exits 1 on empty list; suppress to avoid errexit.
-          LOCKED_POD=$(kubectl get pod -n "${APP_NS}" \
-            -l kasten.io/psmdb-fsync-locked=true \
+          # 1. Unlock. || true: jsonpath '{.items[0]}' exits 1 on an empty list.
+          LOCKED_POD=$(kubectl get pod -n "${APP_NS}" -l kasten.io/psmdb-fsync-locked=true \
             -o jsonpath='{.items[0].metadata.name}' 2>/dev/null) || true
-
           if [ -z "${LOCKED_POD}" ]; then
-            echo "WARNING: No pod with label kasten.io/psmdb-fsync-locked=true — nothing to unlock"
+            # backupPrehook failed. Kasten may retry it with the PVCs it already chose,
+            # so the label must not move now.
+            echo "WARNING: No pod with label kasten.io/psmdb-fsync-locked=true — nothing to unlock, label not moved"
             exit 0
+          else
+            echo "Unlocking pod: ${LOCKED_POD}"
+            kubectl exec -n "${APP_NS}" "${LOCKED_POD}" -c mongod -- \
+              mongosh "mongodb://localhost:27017/admin" -u "${U}" -p "${P}" --quiet \
+              --eval 'print("fsyncUnlock lockCount:", db.fsyncUnlock().lockCount.toString())'
+            kubectl label pod "${LOCKED_POD}" -n "${APP_NS}" kasten.io/psmdb-fsync-locked-
+            echo "Pod ${LOCKED_POD} unlocked"
           fi
 
-          echo "Unlocking pod: ${LOCKED_POD}"
-          kubectl exec -n "${APP_NS}" "${LOCKED_POD}" -c mongod -- \
-            mongosh "mongodb://localhost:27017/admin" \
-            -u "${CLUSTER_ADMIN_USER}" -p "${CLUSTER_ADMIN_PASS}" \
-            --quiet \
-            --eval 'print("fsyncUnlock lockCount:", db.fsyncUnlock().lockCount.toString())'
+          # 2. Make sure the label is on a secondary for the NEXT backup. Keep it where it
+          #    is if that member is still a secondary.
+          role() {
+            kubectl exec -n "${APP_NS}" "$1" -c mongod -- \
+              mongosh "mongodb://localhost:27017/admin" -u "${U}" -p "${P}" --quiet \
+              --eval 'const h=db.hello(); print(h.isWritablePrimary ? "primary" : (h.secondary ? "secondary" : "unknown"))' \
+              2>/dev/null || echo "unknown"
+          }
+          mapfile -t LABELLED < <(kubectl get pvc -n "${APP_NS}" -l "${SEL},${LABEL}=true" \
+            -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}')
+          if [ "${#LABELLED[@]}" -eq 1 ] && [ "$(role "${LABELLED[0]#mongod-data-}")" = "secondary" ]; then
+            echo "Next backup member: ${LABELLED[0]#mongod-data-} (unchanged)"
+            exit 0
+          fi
+          for (( i=REPLICAS-1; i>=0; i-- )); do
+            POD="${CR_NAME}-${REPLSET}-${i}"
+            if [ "$(role "${POD}")" = "secondary" ]; then
+              for PVC in $(kubectl get pvc -n "${APP_NS}" -l "${SEL},${LABEL}=true" -o name); do
+                kubectl label -n "${APP_NS}" "${PVC}" "${LABEL}-"
+              done
+              kubectl label pvc "mongod-data-${POD}" -n "${APP_NS}" "${LABEL}=true" --overwrite
+              echo "Next backup member: ${POD} (label moved)"
+              exit 0
+            fi
+          done
+          echo "WARNING: no secondary found; the label was not moved. If it is on the primary, the next backup steps it down."
 
-          kubectl label pod "${LOCKED_POD}" -n "${APP_NS}" kasten.io/psmdb-fsync-locked-
-          echo "Pod ${LOCKED_POD} unlocked"
+  restorePrehook:
+    # Called by Kasten (9.0.10+) BEFORE it changes anything in the target namespace,
+    # and only when the bound PerconaServerMongoDB CR exists there (in-place restore).
+    # Not called after the CR or the namespace was deleted, nor for a restore into a
+    # new namespace.
+    #
+    # Deletes the CR (the operator then stops the pods), then the StatefulSets and all
+    # the mongod PVCs of this cluster, by label. The restore point holds only the PVC of
+    # the backup member: Kasten restores it, the operator starts the replica set on it,
+    # and the other members start on new empty PVCs and copy the data from it (MongoDB
+    # initial sync). An old PVC left in place would keep its old data and could win the
+    # election. The StatefulSet and the PVCs are deleted by label, not left to garbage
+    # collection: objects restored by Kasten have no ownerReference.
+    #
+    # Idempotent: --ignore-not-found everywhere; the loop passes at once if everything
+    # is already gone. Exits 1 after TIMEOUT seconds; Kasten then stops the restore
+    # before it changes the data (but the CR may already be deleted: Kasten does not
+    # undo a hook).
+    phases:
+    - func: KubeTask
+      name: deleteClusterAndPVCs
+      args:
+        namespace: kasten-io
+        image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
+        command:
+        - bash
+        - -c
+        - |
+          set -euo pipefail
+          NS="{{ .Object.metadata.namespace }}"
+          NAME="{{ .Object.metadata.name }}"
+          SEL="app.kubernetes.io/instance=${NAME},app.kubernetes.io/component=mongod"
+          TIMEOUT=600
+          echo "restorePrehook: deleting PerconaServerMongoDB ${NS}/${NAME} and its mongod PVCs"
+          kubectl delete psmdb "${NAME}" -n "${NS}" --ignore-not-found=true --wait=false
+          start=$(date +%s)
+          while true; do
+            # An API error makes kubectl exit non-zero and fails the hook (set -e).
+            cr="$(kubectl get psmdb "${NAME}" -n "${NS}" -o name --ignore-not-found)"
+            left="$(kubectl get statefulset,pod,pvc -n "${NS}" -l "${SEL}" -o name | tr '\n' ' ')"
+            elapsed=$(( $(date +%s) - start ))
+            if [ -z "${cr}" ] && [ -n "${left// /}" ]; then
+              # Only once the CR is gone: while it exists the operator recreates them.
+              kubectl delete statefulset,pvc -n "${NS}" -l "${SEL}" --ignore-not-found=true --wait=false >/dev/null
+            fi
+            if [ -z "${cr}${left// /}" ]; then
+              echo "restorePrehook: CR, StatefulSet, pods and PVCs deleted after ${elapsed}s"
+              break
+            fi
+            if [ "${elapsed}" -ge "${TIMEOUT}" ]; then
+              echo "restorePrehook: ERROR still present after ${TIMEOUT}s: ${cr} ${left}"
+              exit 1
+            fi
+            sleep 5
+          done
+
+  restorePosthook:
+    # Kasten has restored the backup member's PVC, the CR and the StatefulSet, and the
+    # pods are running. Puts the owner reference back on the StatefulSet (see step 1),
+    # then waits until the replica set has a primary and a secondary, and puts the
+    # backup-member label on a secondary, so that the next backup does not need a
+    # stepDown (the restored member often becomes the primary). The label step never
+    # fails the restore: if the replica set is not ready in time, it prints a warning.
+    phases:
+    - func: KubeTask
+      name: labelNextBackupMember
+      args:
+        namespace: kasten-io
+        image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
+        command:
+        - bash
+        - -o
+        - pipefail
+        - -c
+        - |
+          APP_NS="{{ .Object.metadata.namespace }}"
+          CR_NAME="{{ .Object.metadata.name }}"
+          LABEL="blueprint-ai/psmdb-backup-member"
+          SEL="app.kubernetes.io/instance=${CR_NAME},app.kubernetes.io/component=mongod"
+          TIMEOUT=600
+          U=$(kubectl get secret "${CR_NAME}-secrets" -n "${APP_NS}" \
+            -o jsonpath='{.data.MONGODB_CLUSTER_ADMIN_USER}' | base64 -d)
+          P=$(kubectl get secret "${CR_NAME}-secrets" -n "${APP_NS}" \
+            -o jsonpath='{.data.MONGODB_CLUSTER_ADMIN_PASSWORD}' | base64 -d)
+          REPLSET=$(kubectl get psmdb "${CR_NAME}" -n "${APP_NS}" -o jsonpath='{.spec.replsets[0].name}')
+          REPLICAS=$(kubectl get psmdb "${CR_NAME}" -n "${APP_NS}" -o jsonpath='{.spec.replsets[0].size}')
+          role() {
+            kubectl exec -n "${APP_NS}" "$1" -c mongod -- \
+              mongosh "mongodb://localhost:27017/admin" -u "${U}" -p "${P}" --quiet \
+              --eval 'const h=db.hello(); print(h.isWritablePrimary ? "primary" : (h.secondary ? "secondary" : "unknown"))' \
+              2>/dev/null || echo "unknown"
+          }
+
+          # 1. Give the StatefulSet back its owner reference to the CR. Kasten restores the
+          #    StatefulSet without it and the operator does not add it back. Without it,
+          #    Kasten no longer links the mongod PVCs to the CR, and the blueprint bound to
+          #    the CR is not called at the next backups: no fsyncLock, and the backup still
+          #    succeeds (seen on Kasten 9.0.11 with operator 1.22.0).
+          CR_UID=$(kubectl get psmdb "${CR_NAME}" -n "${APP_NS}" -o jsonpath='{.metadata.uid}')
+          [ -n "${CR_UID}" ] || { echo "restorePosthook: ERROR cannot read the CR ${CR_NAME}"; exit 1; }
+          for STS in $(kubectl get statefulset -n "${APP_NS}" -l "${SEL}" -o name); do
+            if [ -z "$(kubectl get "${STS}" -n "${APP_NS}" -o jsonpath='{.metadata.ownerReferences}')" ]; then
+              kubectl patch "${STS}" -n "${APP_NS}" --type=merge -p "{\"metadata\":{\"ownerReferences\":[{\"apiVersion\":\"psmdb.percona.com/v1\",\"kind\":\"PerconaServerMongoDB\",\"name\":\"${CR_NAME}\",\"uid\":\"${CR_UID}\",\"controller\":true}]}}"
+              echo "restorePosthook: owner reference set on ${STS} -> PerconaServerMongoDB/${CR_NAME}"
+            fi
+          done
+
+          # 2. Label a secondary for the next backup.
+          start=$(date +%s)
+          while [ $(( $(date +%s) - start )) -lt ${TIMEOUT} ]; do
+            ROLES=""; SECONDARY=""
+            for (( i=REPLICAS-1; i>=0; i-- )); do
+              POD="${CR_NAME}-${REPLSET}-${i}"; R=$(role "${POD}")
+              ROLES="${ROLES} ${POD}=${R}"
+              [ "${R}" = "secondary" ] && [ -z "${SECONDARY}" ] && SECONDARY="${POD}"
+            done
+            if [[ "${ROLES}" == *"=primary"* ]] && [ -n "${SECONDARY}" ]; then
+              for PVC in $(kubectl get pvc -n "${APP_NS}" -l "${SEL},${LABEL}=true" -o name); do
+                kubectl label -n "${APP_NS}" "${PVC}" "${LABEL}-"
+              done
+              kubectl label pvc "mongod-data-${SECONDARY}" -n "${APP_NS}" "${LABEL}=true" --overwrite
+              echo "restorePosthook:${ROLES}; next backup member: ${SECONDARY}"
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "WARNING restorePosthook: no primary and secondary after ${TIMEOUT}s:${ROLES}."
+          echo "The label was not moved. If it is on the primary, the next backup steps it down."

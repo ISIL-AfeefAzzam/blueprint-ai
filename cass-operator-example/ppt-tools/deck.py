@@ -70,14 +70,14 @@ d.table_slide(
          "It creates a MedusaBackupJob, so it assumes K8ssandra with Medusa. With plain "
          "cass-operator every backup fails.",
          "Binds its own blueprint to the CR, which replaces the built-in one"),
-        ("Only the topmost owner's blueprint runs — found from a workload",
-         "A blueprint on the StatefulSets never runs. Exclude the StatefulSets from the "
-         "backup and no hook runs at all: nothing is flushed, the backup still succeeds.",
-         "Lives on the CR; the policy keeps the StatefulSets"),
+        ("Only the topmost owner's blueprint runs",
+         "A blueprint on the StatefulSets never runs. On 9.0.6, a backup without the "
+         "StatefulSets ran no hook at all; on 9.0.11 the hook runs on the CR anyway.",
+         "Lives on the CR; check every backup's flush output"),
         ("Workloads are restored before custom resources",
          "Pods wait for the operator, the operator waits for the CR, Kasten waits for the "
-         "pods: the restore stops at about 94%.",
-         "Restore excludes the StatefulSets; the operator recreates them"),
+         "pods: the restore stops at about 95%. Still true on 9.0.11.",
+         "9.0.11: the policy leaves the StatefulSets out. Older: exclude them at restore"),
     ],
     col_widths=[3.2, 5.6, 3.5],
     row_heights=[0.5, 1.1, 1.3, 1.1],
@@ -92,25 +92,30 @@ d.table_slide(
          "Waits for the datacenter to be Ready. Lists the datacenter's PVCs — the ones Kasten "
          "snapshots — and the running pods that mount them; a PVC with no running pod fails "
          "the backup. Runs nodetool flush, then sync, on every node in parallel."),
+        ("restorePrehook",
+         "Kasten 9.0.10+, in-place restore only. Deletes the CassandraDatacenter and waits "
+         "until its StatefulSets, pods and PVCs are gone; deletes by label what a previous "
+         "restore left without an owner."),
         ("restorePosthook",
          "Waits for the datacenter to be Ready, checks every node is Up/Normal, then runs "
          "nodetool repair --full -pr on each node in turn: -pr repairs each token range "
          "exactly once across the ring."),
     ],
     col_widths=[2.6, 9.7],
-    row_heights=[0.5, 1.5, 1.3])
+    row_heights=[0.5, 1.3, 1.0, 1.1])
 
 d.two_dark(
     "What a restore involves",
-    "One manual step, one filter",
+    "On Kasten 9.0.11: nothing by hand — a plain restore",
     [
-        ("01", "DELETE THE DATACENTER FIRST", "The one manual step",
-         "The operator deletes its pods and PVCs. Kasten then restores the PVCs, the "
-         "superuser Secret and the CR into a clean namespace. Nodes keep their identity from "
-         "the volume, even though every pod gets a new IP."),
-        ("02", "EXCLUDE THE STATEFULSETS", "The one restore filter",
-         "The operator creates them from the restored CR, they bind to the restored PVCs by "
-         "name, each node replays its commit log, and the posthook repairs the ring."),
+        ("01", "restorePrehook DELETES THE DATACENTER", "Automatic on Kasten 9.0.10+",
+         "The operator deletes its pods and PVCs; the hook deletes by label what an earlier "
+         "restore left without an owner. Kasten then restores the PVCs, the Secret and the CR "
+         "into a clean namespace. Before 9.0.10: delete the CR by hand."),
+        ("02", "NO STATEFULSET IN THE RESTORE POINT", "The policy excludes them (9.0.11)",
+         "A hook cannot change what a restore restores, so the policy leaves them out. The "
+         "operator recreates them from the restored CR; the posthook repairs the ring. "
+         "Before 9.0.11: exclude them in every restore."),
     ])
 
 d.hero(

@@ -71,11 +71,104 @@ actions:
               mariadb -uroot -p"${MARIADB_ROOT_PASSWORD}" -e "UNLOCK TABLES;" 2>/dev/null || true
               echo "Unquiesce complete"
 
+  restorePrehook:
+    # Called by Kasten (9.0.10+) BEFORE it changes anything in the target namespace,
+    # and only when the bound MariaDB CR exists there (in-place restore). Not called
+    # after the CR or the namespace was deleted, nor for a restore into a new namespace.
+    #
+    # Deletes the MariaDB CR so the operator stops reconciling the StatefulSet.
+    # Otherwise the operator recreates the PVC as soon as Kasten deletes it, and the
+    # restore times out. Then, once the CR is gone, deletes the StatefulSet <name>.
+    # An operator-created StatefulSet is garbage-collected with the CR, but a StatefulSet
+    # restored by Kasten has no owner reference (seen on Kasten 9.0.11) and would stay,
+    # with its pod still using the PVC. The PVC has no owner and is kept; Kasten replaces
+    # it, then restores the StatefulSet and the CR from the restore point.
+    #
+    # Idempotent: --ignore-not-found everywhere, and the wait loop passes at once if
+    # everything is already gone. Fails (exit 1) if the CR, StatefulSet or pod is still
+    # there after TIMEOUT seconds; Kasten then stops the restore before it changes the
+    # data (but the CR may already be deleted: Kasten does not undo a hook).
+    phases:
+      - func: KubeTask
+        name: deleteMariaDBCR
+        args:
+          namespace: kasten-io
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
+          command:
+            - bash
+            - -c
+            - |
+              set -euo pipefail
+              NS="{{ .Object.metadata.namespace }}"
+              NAME="{{ .Object.metadata.name }}"
+              TIMEOUT=300
+              echo "restorePrehook: deleting MariaDB ${NS}/${NAME} before the restore"
+              kubectl delete mariadb "${NAME}" -n "${NS}" --ignore-not-found=true --wait=false
+              start=$(date +%s)
+              while true; do
+                # An API error makes kubectl exit non-zero and fails the hook (set -e),
+                # so it is never mistaken for "deleted".
+                left="$(kubectl get mariadb/"${NAME}" statefulset/"${NAME}" pod/"${NAME}-0" \
+                  -n "${NS}" -o name --ignore-not-found | tr '\n' ' ')"
+                elapsed=$(( $(date +%s) - start ))
+                # Delete the StatefulSet only after the CR is gone, otherwise the
+                # operator recreates it.
+                case " ${left}" in
+                  *" mariadb."*) ;;
+                  *" statefulset.apps/${NAME} "*)
+                    kubectl delete statefulset "${NAME}" -n "${NS}" --ignore-not-found=true --wait=false ;;
+                esac
+                if [ -z "${left// /}" ]; then
+                  echo "restorePrehook: MariaDB CR, StatefulSet and pod deleted after ${elapsed}s"
+                  break
+                fi
+                if [ "${elapsed}" -ge "${TIMEOUT}" ]; then
+                  echo "restorePrehook: ERROR still present after ${TIMEOUT}s: ${left}"
+                  exit 1
+                fi
+                sleep 3
+              done
+              # Short grace period so the PVC is released by the node before Kasten replaces it
+              sleep 5
+
   restorePosthook:
     # Called by Kasten AFTER PVC restore and application manifests are back.
-    # Phase 1 (WaitV2): wait for the MariaDB operator to reconcile the CR to Ready.
-    # Phase 2 (KubeExec): verify the database accepts connections.
+    # Phase 1 (KubeTask): put the ownerReference back on the StatefulSet.
+    # Phase 2 (WaitV2): wait for the MariaDB operator to reconcile the CR to Ready.
+    # Phase 3 (KubeExec): verify the database accepts connections.
     phases:
+      # A StatefulSet restored by Kasten has no ownerReference, and the operator does not
+      # add it back (seen on Kasten 9.0.11, mariadb-operator 25.10.4). Without it, the next
+      # backups complete but Kasten does not call backupPrehook / backupPosthook on the
+      # MariaDB CR: no quiesce, and no error. This phase points the StatefulSet back to the
+      # restored CR (the live UID). Idempotent: it does nothing when an owner is already set.
+      - func: KubeTask
+        name: setStatefulSetOwner
+        args:
+          namespace: kasten-io
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
+          command:
+            - bash
+            - -c
+            - |
+              set -euo pipefail
+              NS="{{ .Object.metadata.namespace }}"
+              NAME="{{ .Object.metadata.name }}"
+              CR_UID="$(kubectl get mariadb "${NAME}" -n "${NS}" -o jsonpath='{.metadata.uid}')"
+              [ -n "${CR_UID}" ] || { echo "restorePosthook: ERROR cannot read MariaDB ${NS}/${NAME}"; exit 1; }
+              # The StatefulSet may not exist yet if the operator has not created it.
+              for i in $(seq 1 60); do
+                kubectl get statefulset "${NAME}" -n "${NS}" -o name --ignore-not-found | grep -q . && break
+                sleep 5
+              done
+              OWNERS="$(kubectl get statefulset "${NAME}" -n "${NS}" -o jsonpath='{.metadata.ownerReferences}')"
+              if [ -z "${OWNERS}" ]; then
+                kubectl patch statefulset "${NAME}" -n "${NS}" --type=merge -p \
+                  "{\"metadata\":{\"ownerReferences\":[{\"apiVersion\":\"k8s.mariadb.com/v1alpha1\",\"kind\":\"MariaDB\",\"name\":\"${NAME}\",\"uid\":\"${CR_UID}\",\"controller\":true,\"blockOwnerDeletion\":true}]}}"
+                echo "restorePosthook: owner reference set on statefulset/${NAME} -> MariaDB/${NAME} (${CR_UID})"
+              else
+                echo "restorePosthook: statefulset/${NAME} already has an owner: ${OWNERS}"
+              fi
       - func: WaitV2
         name: waitForMariaDBReady
         args:
@@ -84,7 +177,7 @@ actions:
             anyOf:
               - condition: '{{ range .status.conditions }}{{ if and (eq .type "Ready") (eq .status "True") }}true{{ end }}{{ end }}'
                 objectReference:
-                  apiVersion: v1
+                  apiVersion: v1alpha1
                   group: k8s.mariadb.com
                   name: "{{ .Object.metadata.name }}"
                   namespace: "{{ .Object.metadata.namespace }}"

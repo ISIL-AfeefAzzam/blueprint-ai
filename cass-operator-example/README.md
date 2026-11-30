@@ -14,13 +14,21 @@ flushes each node before the snapshot and repairs the ring after a restore.
 
 | Component | Version |
 |---|---|
-| Kubernetes | `1.31.6` |
-| OpenShift | `4.18.6` |
-| Kasten | `9.0.6` (OLM operator `k10-kasten-operator-rhmp.v9.0.6`) |
-| cass-operator | `1.23.2` (OLM, `certified-operators`, channel `stable`) |
+| Kubernetes | `1.33` (EKS) |
+| Kasten | `9.0.11` (Helm chart `k10-9.0.11`) |
+| cass-operator | `1.23.2` (Helm chart `k8ssandra/cass-operator 0.56.0`) |
+| cert-manager | `v1.21.3` (Helm chart `jetstack/cert-manager`), needed by cass-operator |
 | Apache Cassandra | `5.0.5` (image `cr.k8ssandra.io/k8ssandra/cass-management-api:5.0.5-ubi`) |
-| Storage | Azure Disk CSI (`managed-csi`), snapshot class `csi-azuredisk-vsc` |
-| Tool image | `ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.6` ([Dockerfile](../images/kasten-tools/Dockerfile)) |
+| Storage | AWS EBS CSI (`ebs-sc`, gp3), snapshot class `ebs-vsc` |
+| Tool image | `ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11` ([Dockerfile](../images/kasten-tools/Dockerfile)) |
+
+The blueprint was first developed and validated on OpenShift `4.18.6` (Kubernetes `1.31.6`) with
+Kasten `9.0.6`, cass-operator `1.23.2` from OLM and Azure Disk CSI (`managed-csi`), without
+`restorePrehook`. The heavy-load tests in [consistency-perf-test/](consistency-perf-test/) and the
+export measurement ran on that cluster. The `restorePrehook` action was added later, and the
+blueprint was validated again end to end on the EKS cluster above (see
+[Restore tests on Kasten 9.0.11](#restore-tests-on-kasten-9011)). Nothing in `blueprint.yaml` is
+platform-specific; only the operator installation and the ServiceAccount differ on OpenShift.
 
 Detect your Kasten version:
 
@@ -30,12 +38,10 @@ helm ls -n kasten-io
 kubectl get csv -n kasten-io -o jsonpath='{.items[?(@.spec.displayName=="Veeam Kasten")].spec.version}'
 ```
 
-> **Tool image note.** CI publishes `kasten-tools:9.0.6` when this blueprint is merged to the
-> default branch. The hooks were validated with an image built from the same
-> [Dockerfile](../images/kasten-tools/Dockerfile) with `--build-arg KASTEN_VERSION=9.0.6
-> --build-arg KUBECTL_VERSION=1.31.6`, pushed to the cluster's internal registry. The published
-> tag is built with the Dockerfile default `KUBECTL_VERSION=1.32.0`, which is within the
-> supported version skew of a 1.31 cluster.
+> **On Kasten 9.0.11 there is no manual step before or during a restore.** The `restorePrehook`
+> action deletes the datacenter, and the policy leaves the StatefulSets out of the backup, so a
+> plain restore (no filter) works. On older Kasten versions two steps are manual — see
+> [Older Kasten versions](#older-kasten-versions).
 
 ## Pattern
 
@@ -74,7 +80,8 @@ restarts. That is an outage, not a quiesce.
 
 ## Three Kasten behaviours you must know
 
-All three were observed on Kasten `9.0.6`.
+All three were observed on Kasten `9.0.6`. Behaviours 2 and 3 were tested again on `9.0.11`;
+one result changed (behaviour 2).
 
 ### 1. Kasten has a built-in blueprint for `CassandraDatacenter`, and it needs Medusa
 
@@ -107,28 +114,45 @@ the **topmost owner**. When both a StatefulSet and the CR carry a blueprint, it 
 Multiple blueprints found in ownership chain. The topmost owner's blueprint will be used.
 ```
 
-Two consequences, both silent — the backup still reports `Complete`:
+Consequences, silent — the backup still reports `Complete`:
 
-| Mistake | Result |
-|---|---|
-| Bind the blueprint to the StatefulSets | It never runs; only the CR's blueprint (or the built-in one) does. |
-| Exclude the StatefulSets from the **backup** | No workload to start from: `backupPrehook` never runs and **nothing is flushed**. |
+| Choice | Kasten `9.0.6` | Kasten `9.0.11` |
+|---|---|---|
+| Bind the blueprint to the StatefulSets | It never runs; only the CR's blueprint (or the built-in one) does. | Not tested again. |
+| Exclude the StatefulSets from the **backup** | No workload to start from: `backupPrehook` never runs and **nothing is flushed**. | `backupPrehook` runs on the CR and flushes every node. The restore point holds the CR, the Secret and the 3 PVC snapshots, and no StatefulSet. |
 
-So the blueprint is bound to the CR, and the policy **keeps** the StatefulSets.
+So the blueprint is bound to the CR. On Kasten `9.0.11` the policy **excludes** the StatefulSets
+(the reason is behaviour 3). On an older Kasten it must **keep** them. Whatever the version,
+check after each backup that every node printed `flushed and synced` (see
+[Run a backup](#run-a-backup)).
 
 ### 3. A restore that includes the StatefulSets waits forever
 
 Kasten restores workloads **before** custom resources, and waits for each workload to become ready.
 A cass-operator pod only starts Cassandra when the operator tells it to, and the operator does
-nothing until the `CassandraDatacenter` exists. The restore stops at about 94% and does not move:
-the pods show `1/2` (Management API up, Cassandra not started) indefinitely.
+nothing until the `CassandraDatacenter` exists. So each side waits for the other: Kasten waits for
+the pods, the pods wait for the operator, the operator waits for the CR, and Kasten restores the CR
+only after the pods are ready. The restore stops at 94–95% and does not move: the pods show `1/2`
+(Management API up, Cassandra not started). Seen on Kasten `9.0.6` and again on `9.0.11`, after
+`restorePrehook` had deleted the datacenter (still at 95% after 12 minutes).
 
-Restored StatefulSets also come back **without an owner reference**, so the operator does not adopt
-them, and deleting the CR later leaves them behind.
+Restored StatefulSets also come back **without an owner reference**, and the operator does not add
+one. Deleting the CR later leaves them behind (with their pods and PVCs). `restorePrehook` deletes
+these leftovers by label, so the next restore still works.
 
-**So the restore excludes the StatefulSets** (see [Restore](#restore)). Kasten restores the PVCs,
-the Secret and the CR; the operator then creates the StatefulSets, which bind to the restored PVCs
-by name and are owned by the CR as normal.
+**So no StatefulSet must be restored.** Kasten restores the PVCs, the Secret and the CR; the
+operator then creates the StatefulSets, which bind to the restored PVCs by name and are owned by
+the CR as normal. There are two ways to get there:
+
+| Where | How | Kasten version |
+|---|---|---|
+| **Policy** (shipped in [policy.yaml](policy.yaml)) | Exclude the StatefulSets from the backup. The restore point holds none, so a plain restore needs no filter. | `9.0.11` (tested). Not on `9.0.6`: the backup hook does not run (behaviour 2). |
+| **Restore** | Exclude the StatefulSets in every `RestoreAction` (or deselect them in the dashboard). | Every version. Also needed for a restore point taken with a policy that kept them. |
+
+The blueprint cannot do it. **A hook cannot change what a restore restores**: the filter belongs
+to the `RestoreAction`, and `restorePrehook` runs inside that restore, after Kasten has decided
+what to restore. **`restorePrehook` cannot break the wait** either: it runs before Kasten
+restores anything, and the wait starts later, when Kasten restores the StatefulSets.
 
 ## How it works
 
@@ -149,8 +173,15 @@ flushed, the prehook failed with `ERROR: flush failed on at least one node`, the
 
 ### Restore
 
-1. **Manual:** delete the `CassandraDatacenter` and wait for its pods and PVCs to be deleted.
-2. Kasten restores the PVCs, the superuser Secret and the CR, **excluding the StatefulSets**.
+1. `restorePrehook` deletes the `CassandraDatacenter` and waits until its StatefulSets, pods and
+   PVCs are gone. The operator deletes the PVCs, and Kubernetes deletes the StatefulSets it owns.
+   What the CR does not own any more (StatefulSets left by an earlier restore that included them)
+   the hook deletes by the label `cassandra.datastax.com/datacenter=<dc>`. Kasten calls this
+   action only when the CR exists in the target namespace (in-place restore). After a namespace
+   loss, or for a restore into a new namespace, there is nothing to delete and Kasten does not
+   call it.
+2. Kasten restores the PVCs, the superuser Secret and the CR. The restore point holds no
+   StatefulSet, because the policy excluded them (behaviour 3).
 3. cass-operator creates the StatefulSets. Each node starts on its restored volume, replays its
    commit log, and discards any SSTable that was half-written when the snapshot was taken (the log
    shows `Unfinished transaction log, deleting …` or `Removing orphans for …` — expected).
@@ -160,11 +191,20 @@ flushed, the prehook failed with `ERROR: flush failed on at least one node`, the
 Every pod gets a new IP address. Nodes keep their identity (host ID) from the restored volume, and
 the cluster reforms normally.
 
+### Older Kasten versions
+
+| Kasten | Before the restore | In the `RestoreAction` |
+|---|---|---|
+| `9.0.11` (tested) | Nothing | Nothing |
+| `9.0.10` (not tested) | Nothing: `restorePrehook` exists since `9.0.10` | Not known whether the backup hook runs with the StatefulSets excluded. Keep them in the policy and exclude them at restore, or test it (behaviour 2). |
+| before `9.0.10` (tested on `9.0.6`) | Delete the datacenter by hand (see [Preparation before a restore](#preparation-before-a-restore)) | Keep the StatefulSets in the policy, and exclude them in every restore |
+
 ## Blueprint actions
 
 | Action | What it does |
 |---|---|
 | `backupPrehook` | Waits for the datacenter to be `Ready` and not stopped; lists the datacenter's PVCs and the pods that mount them (fails if a PVC is not mounted by a running pod, warns about other PVCs in the namespace); runs `nodetool flush` then `sync` on every node in parallel |
+| `restorePrehook` | Kasten 9.0.10+, in-place restore only. Deletes the `CassandraDatacenter`, then waits (up to 10 minutes) until the CR and the StatefulSets, pods and PVCs labelled `cassandra.datastax.com/datacenter=<dc>` are gone. Once the CR is gone, deletes by that label any StatefulSet or PVC still there (left without an owner by an earlier restore). Exits with an error if anything remains after 10 minutes |
 | `restorePosthook` | Waits for the datacenter to be `Ready`; checks every node is Up/Normal; runs `nodetool repair --full -pr` on each node in turn |
 
 ### Why `repair --full -pr`
@@ -206,6 +246,20 @@ restored**. Check the data before you restore again.
 The operator lives in `cass-operator`; the datacenter in its own namespace. Kasten backs up the
 datacenter namespace, never the operator.
 
+On plain Kubernetes (as tested on EKS), install cert-manager, then cass-operator with its Helm
+chart, watching every namespace:
+
+```bash
+helm repo add jetstack https://charts.jetstack.io
+helm repo add k8ssandra https://helm.k8ssandra.io/stable
+helm install cert-manager jetstack/cert-manager -n cert-manager --create-namespace \
+  --version v1.21.3 --set crds.enabled=true --wait
+helm install cass-operator k8ssandra/cass-operator -n cass-operator --create-namespace \
+  --version 0.56.0 --set global.clusterScoped=true --wait     # operator 1.23.2
+```
+
+On OpenShift (the first validation), install it from OLM:
+
 ```bash
 kubectl create namespace cass-operator
 kubectl apply -f - <<'EOF'
@@ -231,11 +285,16 @@ EOF
 kubectl get csv -n cass-operator | grep cass-operator     # wait for Succeeded
 ```
 
-On plain Kubernetes, install cass-operator with its Helm chart or kustomize instead
-([instructions](https://github.com/k8ssandra/cass-operator#installing-the-operator)). It needs
-cert-manager.
+### 2. The `cassandra` ServiceAccount
 
-### 2. OpenShift only: let Cassandra run as UID 999
+The CR names the ServiceAccount `cassandra` in `spec.serviceAccount`. Create it before the CR.
+On plain Kubernetes a plain ServiceAccount is enough:
+
+```bash
+kubectl create serviceaccount cassandra -n cassandra-test
+```
+
+**On OpenShift, let Cassandra run as UID 999.**
 
 cass-operator runs Cassandra as UID `999` with fsGroup `999`. The default `restricted-v2` SCC
 rejects that (`999 is not an allowed group`). [openshift-scc.yaml](openshift-scc.yaml) creates a
@@ -258,24 +317,25 @@ kubectl get profile <name> -n kasten-io -o jsonpath='{.spec.type}'   # must prin
 
 ```bash
 kubectl create namespace cassandra-test
-kubectl apply -f openshift-scc.yaml            # OpenShift only
+kubectl create serviceaccount cassandra -n cassandra-test   # plain Kubernetes
+kubectl apply -f openshift-scc.yaml                         # OpenShift only (instead)
 kubectl apply -f cassandradatacenter.yaml
 kubectl get cassdc dc1 -n cassandra-test -o jsonpath='{.status.cassandraOperatorProgress}'   # wait for Ready
 ```
 
-[cassandradatacenter.yaml](cassandradatacenter.yaml) creates Cassandra `5.0.5` with 3 nodes: one
-rack per availability zone, one node per rack. cass-operator creates **one StatefulSet per rack**
-(`demo-dc1-r1-sts`, `-r2-sts`, `-r3-sts`). The operator starts the nodes one at a time; allow about
-5 minutes.
+[cassandradatacenter.yaml](cassandradatacenter.yaml) creates Cassandra `5.0.5` with 3 nodes: three
+racks, one node per rack. cass-operator creates **one StatefulSet per rack** (`demo-dc1-r1-sts`,
+`-r2-sts`, `-r3-sts`). The operator starts the nodes one at a time; allow about 5 minutes.
 
-> **Storage class**: `managed-csi` is the Azure Disk CSI storage class used in our test environment.
+> **Storage class**: `ebs-sc` is the AWS EBS CSI storage class used in our test environment.
 > Replace it with a storage class that supports CSI snapshots on your cluster
-> (for example, `ebs-sc` on AWS, `standard-rwo` on GKE, your custom class on bare-metal, and so on).
+> (for example, `managed-csi` on AKS, `standard-rwo` on GKE, your custom class on bare-metal, and so on).
 > The class must have a matching `VolumeSnapshotClass` registered with Kasten.
 > Do **not** use legacy in-tree classes (for example, `gp2` on AWS) — they do not support CSI snapshots.
 
-> **Zones**: the racks use `nodeAffinityLabels` for the zones `francecentral-1/2/3`. Replace them
-> with your zones, or remove them.
+> **Zones**: in production, put each rack in its own availability zone with `nodeAffinityLabels`
+> (an example is in the file's header comment). The EKS test cluster had nodes in only two zones,
+> so the racks carry no zone there. The OpenShift validation used one rack per zone.
 
 > **Heap**: 2 GB inside a 4 GiB container. 1 GB was too small under the heavy-write test: one node
 > filled its heap, spent 6 seconds in each garbage collection, dropped millions of writes and could
@@ -311,7 +371,7 @@ sed 's/<your-location-profile>/my-location-profile/' policy.yaml | kubectl apply
 |---|---|
 | [blueprint.yaml](blueprint.yaml) | Blueprint `cassandra-cass-operator-bp` |
 | [blueprintbinding.yaml](blueprintbinding.yaml) | Binds it to every `CassandraDatacenter` (the CR, not the StatefulSets) |
-| [policy.yaml](policy.yaml) | On-demand policy for `cassandra-test`. Keeps the StatefulSets (see behaviour 2); excludes the OLM `ClusterServiceVersion` copies |
+| [policy.yaml](policy.yaml) | On-demand policy for `cassandra-test`. Excludes the StatefulSets (Kasten `9.0.11`; see behaviours 2 and 3) and the OLM `ClusterServiceVersion` copies |
 
 ## Run a backup
 
@@ -331,11 +391,13 @@ EOF
 ```
 
 Check the prehook output. Every node must report `flushed and synced`; if the lines are missing,
-the prehook did not run (see behaviour 2) and the snapshots were not flushed.
+the prehook did not run (see behaviour 2) and the snapshots were not flushed. Do this check in
+particular after a Kasten upgrade: the policy excludes the StatefulSets, and on Kasten `9.0.6`
+that stopped the prehook from running.
 
 ```bash
 kubectl logs -n kasten-io deploy/kanister-svc --since=10m \
-  | jq -r 'select((.Pod_Out? // "") | test("flushed|datacenter")) | .Pod_Out'
+  | jq -rR 'fromjson? | select((.Pod_Out? // "") | test("flushed|datacenter")) | .Pod_Out'
 # datacenter dc1: 3 PVC(s): server-data-demo-dc1-r1-sts-0 server-data-demo-dc1-r2-sts-0 server-data-demo-dc1-r3-sts-0
 # demo-dc1-r3-sts-0: flushed and synced
 # demo-dc1-r2-sts-0: flushed and synced
@@ -353,17 +415,37 @@ cql "SELECT * FROM shop.customers;"     # 2 rows, David in CORRUPTED
 
 ## Restore
 
-### Manual pre-restore step (required)
+### Preparation before a restore
 
-Delete the datacenter. The operator deletes its pods **and its PVCs**, which is what lets Kasten
-restore the volumes cleanly. The superuser Secret is not deleted.
+On Kasten 9.0.10 or later, do not delete anything by hand. Create the `RestoreAction` below while
+the datacenter still runs (in place), or after the namespace was lost: in both cases there is
+nothing to prepare.
 
-```bash
-kubectl delete cassdc dc1 -n cassandra-test --wait=true
-kubectl get pods,pvc -n cassandra-test -l cassandra.datastax.com/datacenter=dc1   # wait until empty
-```
+Why the datacenter must go before the restore: while it runs, its pods use the old PVCs and the
+operator keeps managing them. `restorePrehook` deletes the `CassandraDatacenter`; the operator
+then deletes its pods **and its PVCs**, and Kasten restores the volumes into a namespace where no
+Cassandra node runs. The superuser Secret is not deleted.
 
-### Restore, excluding the StatefulSets
+The hook is safe to run again: if the CR is already gone, it deletes only what is left with the
+datacenter label, and the wait ends at once. If something is still there after 10 minutes, the
+hook fails. Kasten tries a failing hook 3 times, then the restore fails before Kasten restores
+anything. The CR is already deleted at that point: find out why the pods or PVCs stay (a
+finalizer, a stuck volume detach), then run the restore again.
+
+> **Only on Kasten before 9.0.10** (the `restorePrehook` action is ignored there): delete the
+> datacenter by hand and wait until its pods and PVCs are gone before you create the
+> `RestoreAction`. If an earlier restore included the StatefulSets, delete them too.
+>
+> ```bash
+> kubectl delete cassdc dc1 -n cassandra-test --wait=true
+> kubectl delete statefulset,pvc -n cassandra-test -l cassandra.datastax.com/datacenter=dc1 --ignore-not-found
+> kubectl get statefulset,pods,pvc -n cassandra-test -l cassandra.datastax.com/datacenter=dc1   # wait until empty
+> ```
+
+### Run the restore
+
+A plain restore, with no filter. The restore point holds no StatefulSet, because the policy
+excluded them.
 
 ```bash
 kubectl get restorepoint -n cassandra-test
@@ -380,20 +462,32 @@ spec:
     name: <RESTORE_POINT_NAME>
     namespace: cassandra-test
   targetNamespace: cassandra-test
-  filters:
-    excludeResources:
-      - group: apps
-        resource: statefulsets     # REQUIRED — see behaviour 3
 EOF
 ```
 
-In the Kasten dashboard, the same is done by deselecting the StatefulSets in the list of resources
-to restore.
+**The restore point contains StatefulSets** when it was taken on a Kasten older than `9.0.11`, or
+by a policy that keeps them. Then you must exclude them in the restore — in the dashboard,
+deselect the StatefulSets in the list of resources to restore — or the restore waits forever
+([behaviour 3](#3-a-restore-that-includes-the-statefulsets-waits-forever)):
 
-If you forget the filter and the restore stops at about 94%: apply
+```yaml
+  filters:
+    excludeResources:
+      - group: apps
+        resource: statefulsets
+```
+
+If a restore that included the StatefulSets stops at 94–95%: apply
 [cassandradatacenter.yaml](cassandradatacenter.yaml) by hand. The operator starts Cassandra in the
-waiting pods and Kasten continues. The restored StatefulSets have no owner reference; delete them
-and let the operator recreate them the next time you delete the CR.
+waiting pods and Kasten continues (tested on Kasten `9.0.11`: `Complete` 143 s after the CR was
+applied, 5 rows back). The restored StatefulSets have no owner reference. The next restore's
+`restorePrehook` deletes them, but **until then, check the flush output of every backup**. With
+other operators on Kasten `9.0.11`, a restored StatefulSet without an owner made the next backups
+run without their hooks, with no error (see
+[kasten-kanister.md](../kasten-kanister.md#restoreprehook--preparation-before-a-restore-kasten-9010)).
+Backups in this state were not tested here. If the `flushed and synced` lines are missing, delete
+the 3 StatefulSets (`kubectl delete statefulset -n cassandra-test -l
+cassandra.datastax.com/datacenter=dc1`); the operator recreates them with an owner.
 
 ### Verify
 
@@ -402,16 +496,50 @@ cql "CONSISTENCY ALL; SELECT * FROM shop.customers;"     # 5 rows, David in Lill
 kubectl get sts -n cassandra-test -o jsonpath='{range .items[*]}{.metadata.name} owner={.metadata.ownerReferences[0].kind}{"\n"}{end}'
 # demo-dc1-r1-sts owner=CassandraDatacenter   (and r2, r3)
 kubectl logs -n kasten-io deploy/kanister-svc --since=20m \
-  | jq -r 'select((.Pod_Out? // "") | test("repair complete")) | .Pod_Out'
-# datacenter dc1: repair complete on 3 node(s)
+  | jq -rR 'fromjson? | select((.Pod_Out? // "") | test("Deleting Cassandra|CR gone|are gone|repair complete")) | .Pod_Out'
+# Deleting CassandraDatacenter cassandra-test/dc1 before the restore         (restorePrehook)
+# datacenter dc1: CR, StatefulSets, pods and PVCs are gone after 16s         (restorePrehook)
+# datacenter dc1: repair complete on 3 node(s)                               (restorePosthook)
 ```
+
+`kanister-svc` also prints lines that are not JSON, hence `fromjson?`.
+
+### Restore tests on Kasten 9.0.11
+
+EKS `1.33`, 3 nodes, 5 rows. Each restore was in place, after the data was corrupted (3 rows
+deleted, 1 row changed), and each was checked at `CONSISTENCY ALL`. Times are from the creation
+of the `RestoreAction` to `Complete`. Tests 1–5 used a restore point taken with a policy that
+**kept** the StatefulSets (the old policy); tests 6–8 used the shipped policy.
+
+| # | Test | Result |
+|---|---|---|
+| 1 | Datacenter running. Restore with the StatefulSet filter, no manual step | `restorePrehook` ran once: CR, StatefulSets, pods and PVCs gone after 16 s. `Complete` in 227 s. 5 rows back. StatefulSets owned by the CR. |
+| 2 | Same, **without** the StatefulSet filter | Hook ran as in 1. The restore stopped at 95%, pods `1/2`, no CR; still there after 12 minutes. After `kubectl apply -f cassandradatacenter.yaml` the restore went on: `Complete` 143 s later, 5 rows back. The restored StatefulSets had **no owner reference**. |
+| 3 | Right after 2 (StatefulSets without owner). Restore with the filter, no manual step | Deleting the CR left the 3 StatefulSets. The hook deleted them by label (`CR gone; deleting what is left of dc1: statefulset.apps/demo-dc1-r1-sts …`); all gone after 28 s. `Complete` in 253 s. 5 rows back. StatefulSets owned by the CR again. |
+| 4 | Right after 3, the same restore again | Hook: gone after 16 s. `Complete` in 216 s. 5 rows back. |
+| 5 | CR deleted by hand first (the path for Kasten before 9.0.10) | `restorePrehook` not called (no CR), nothing failed. `Complete` in 208 s. 5 rows back. |
+| 6 | Backup with the StatefulSets excluded in the policy | `backupPrehook` ran and flushed the 3 nodes. Backup `Complete` in 130 s. The restore point holds the CR, the Secret and the 3 PVC snapshots, and no StatefulSet. |
+| 7 | Restore from 6 with **no filter**, no manual step | Hook: gone after 16 s. `Complete` in 221 s. 5 rows back. The operator created the StatefulSets, owned by the CR. |
+| 8 | Backup with the committed [policy.yaml](policy.yaml), then restore with no filter | Backup `Complete` in 116 s, 3 nodes flushed. Restore `Complete` in 222 s, 5 rows back. |
+| 9 | New datacenter, committed files: backup, restore, backup, restore, backup. Checks that the backup hooks still run after a restore | All 3 backups `Complete` in 112–113 s, each with its own `backupPrehook` and `3 node(s) flushed and synced`. Both restores `Complete` in 209 s, with no filter, 5 rows back. After each restore all 3 StatefulSets had an `ownerReference` to the new `CassandraDatacenter` (same UID as the restored CR): the operator created them, Kasten did not restore them. |
+
+PVCs restored by Kasten have no owner reference either, but this does not matter: cass-operator
+never sets one on these PVCs, and it deletes them by label when the CR is deleted. The hook also
+deletes them by label once the CR is gone.
+
+Not tested: the hook failure path (something still there after 10 minutes), a restore after
+deleting the whole namespace, a restore into a new namespace, and Kasten `9.0.10`. In the first
+two restore cases the CR does not exist, so Kasten does not call the hook, as in test 5. The
+heavy-load tests ([consistency-perf-test/](consistency-perf-test/)) were not repeated on
+`9.0.11`.
 
 ## Validation
 
 | Test | Result |
 |---|---|
 | Step 3 — flush, CSI snapshot, delete the CR, restore PVCs by hand | 5/5 rows back at `CONSISTENCY ALL`; host IDs kept across the IP change |
-| Step 5 — Kasten backup and restore, 5 rows | 5/5 rows back at `CONSISTENCY ALL`; StatefulSets recreated by the operator; repair on 3 nodes |
+| Step 5 — Kasten backup and restore, 5 rows (Kasten `9.0.6`, CR deleted by hand) | 5/5 rows back at `CONSISTENCY ALL`; StatefulSets recreated by the operator; repair on 3 nodes |
+| Step 5 again on Kasten `9.0.11` with `restorePrehook` | 9 tests, all 5/5 rows back — see [Restore tests on Kasten 9.0.11](#restore-tests-on-kasten-9011) |
 | Backup with one node unable to flush | Prehook failed, backup `Failed`, **no restore point created** |
 | [Consistency under heavy load](consistency-perf-test/), run 1 (1 GB heap) | 2,184,195 rows acknowledged before the backup; **0 missing, 0 corrupt** after restore |
 | [Consistency under heavy load](consistency-perf-test/), run 3 (2 GB heap) | 2,458,025 rows acknowledged before the backup; **0 missing, 0 corrupt** after restore; 0 holes among the 1.39 million rows written during the backup |
@@ -484,7 +612,13 @@ kubectl delete namespace cassandra-test
 kubectl delete restorepointcontent -l k10.kasten.io/appNamespace=cassandra-test
 kubectl delete policy cassandra-test-backup -n kasten-io
 kubectl delete -f blueprintbinding.yaml -f blueprint.yaml
-# the operator
+# the operator, Helm install
+helm uninstall cass-operator -n cass-operator
+kubectl delete namespace cass-operator
+# cert-manager, if nothing else on the cluster uses it
+helm uninstall cert-manager -n cert-manager
+kubectl delete namespace cert-manager
+# the operator, OLM install (OpenShift)
 kubectl delete subscription cass-operator -n cass-operator
 kubectl delete csv -n cass-operator -l operators.coreos.com/cass-operator.cass-operator
 kubectl delete namespace cass-operator

@@ -110,9 +110,14 @@ kubectl logs -n $NS -l consistency-test=load --tail=-1 --prefix > load.log
 grep -c 'READ CHECK FAILED' load.log
 kubectl scale deploy ct-load -n $NS --replicas=0
 
-# 5. Restore — the manual step, then the restore without the StatefulSets and without the load
-kubectl delete cassdc dc1 -n $NS --wait=true
-kubectl get pods,pvc -n $NS -l cassandra.datastax.com/datacenter=dc1     # wait until empty
+# 5. Restore without the StatefulSets and without the load.
+#    On Kasten 9.0.10+ the blueprint's restorePrehook deletes the datacenter and waits until its
+#    StatefulSets, pods and PVCs are gone. Only on Kasten before 9.0.10 (the action is ignored
+#    there), do it by hand first:
+#      kubectl delete cassdc dc1 -n $NS --wait=true
+#      kubectl get statefulset,pods,pvc -n $NS -l cassandra.datastax.com/datacenter=dc1   # wait until empty
+#    The StatefulSet filter below is required when the restore point holds StatefulSets (Kasten
+#    before 9.0.11, or a policy that keeps them; README, behaviour 3). It does no harm otherwise.
 kubectl create -f - --validate=false <<'EOF'
 apiVersion: actions.kio.kasten.io/v1alpha1
 kind: RestoreAction
@@ -146,7 +151,9 @@ kubectl logs -n $NS job/ct-verify -f
 ## Results
 
 Cassandra `5.0.5`, 3 nodes (one per availability zone), replication factor 3, Kasten `9.0.6`,
-Azure Disk. 6 load pods, 64 writes in flight each.
+Azure Disk. 6 load pods, 64 writes in flight each. These runs were made before `restorePrehook`
+was added: the datacenter was deleted by hand before each restore. The hook does the same
+deletion, so it does not change what these results show; the load test was not repeated with it.
 
 | Run | Heap | Load during backup | Flush, fastest / slowest node | Backup | Rows below watermark | Missing | Bad checksum | Rows after watermark | Holes after watermark | Result |
 |---|---|---|---|---|---|---|---|---|---|---|

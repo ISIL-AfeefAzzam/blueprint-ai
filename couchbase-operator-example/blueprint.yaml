@@ -65,13 +65,106 @@ actions:
             --repo kasten-repo
           echo "Backup verification done."
 
+  # Kasten 9.0.10+ only. Runs before an in-place restore changes anything, and only if the
+  # keeper Deployment exists in the target namespace. Older Kasten versions ignore this action:
+  # follow the manual steps in the README instead.
+  restorePrehook:
+    phases:
+    - func: KubeTask
+      name: stopCluster
+      args:
+        namespace: kasten-io
+        image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
+        command:
+        - /bin/bash
+        - -c
+        - |
+          set -euo pipefail
+          NAMESPACE="{{ .Deployment.Namespace }}"
+          KEEPER_NAME="{{ .Deployment.Name }}"
+          CLUSTER_NAME="${KEEPER_NAME%-keeper}"
+          # Each wait below is bounded; the whole hook stays well under the
+          # 20-minute Kasten hook timeout.
+          WAIT=180s
+          OPERATOR_LABELS='app.kubernetes.io/name in (couchbase-operator,couchbase-admission-controller)'
+
+          echo "=== Couchbase restore pre-hook: stopping cluster $CLUSTER_NAME in $NAMESPACE ==="
+
+          # 1. Pause the CouchbaseCluster, so that the operator stops reconciling it.
+          #    The admission controller validates this change, so it must happen while the
+          #    admission controller still runs. On a retry (or after the manual steps), the
+          #    admission controller is already stopped and the patch is refused: that is safe
+          #    only if the operator is stopped too.
+          if kubectl get couchbasecluster "$CLUSTER_NAME" -n "$NAMESPACE" >/dev/null 2>&1; then
+            PAUSED=$(kubectl get couchbasecluster "$CLUSTER_NAME" -n "$NAMESPACE" -o jsonpath='{.spec.paused}')
+            if [ "$PAUSED" = "true" ]; then
+              echo "CouchbaseCluster $CLUSTER_NAME is already paused."
+            elif kubectl patch couchbasecluster "$CLUSTER_NAME" -n "$NAMESPACE" \
+                   --type=merge -p '{"spec":{"paused":true}}'; then
+              echo "CouchbaseCluster $CLUSTER_NAME paused."
+            else
+              RUNNING=$(kubectl get deployment -n "$NAMESPACE" -l app.kubernetes.io/name=couchbase-operator \
+                -o jsonpath='{range .items[*]}{.spec.replicas}{"\n"}{end}' | grep -cv '^0$' || true)
+              if [ "$RUNNING" != "0" ]; then
+                echo "ERROR: cannot pause $CLUSTER_NAME and the operator is still running."
+                exit 1
+              fi
+              echo "WARNING: cannot pause $CLUSTER_NAME (admission controller stopped), but the operator is already stopped. Continuing."
+            fi
+          else
+            echo "WARNING: CouchbaseCluster $CLUSTER_NAME not found in $NAMESPACE."
+          fi
+
+          # 2. Stop the operator and the admission controller, so that nothing recreates
+          #    Couchbase pods on the old PVCs while Kasten replaces them. Kasten restores
+          #    their replica count from the restore point afterwards.
+          OPERATORS=$(kubectl get deployment -n "$NAMESPACE" -l "$OPERATOR_LABELS" -o name)
+          if [ -z "$OPERATORS" ]; then
+            echo "WARNING: no Couchbase operator Deployment in $NAMESPACE. If the operator runs in another namespace, it is not stopped: only the paused flag protects the restore."
+          else
+            kubectl scale -n "$NAMESPACE" --replicas=0 $OPERATORS
+          fi
+
+          # 3. Stop the keeper (the Deployment this blueprint is bound to), so that its PVC is
+          #    not in use when Kasten replaces it.
+          kubectl scale deployment "$KEEPER_NAME" -n "$NAMESPACE" --replicas=0
+
+          # 4. Delete the Couchbase pods. The operator created them directly (no StatefulSet),
+          #    and it is stopped, so nothing recreates them.
+          kubectl delete pod -n "$NAMESPACE" -l "couchbase_cluster=$CLUSTER_NAME" --ignore-not-found --wait=false
+
+          # 5. Wait for the operator, Couchbase and keeper pods to go away. Force-delete what
+          #    is left after the wait, then fail if a pod is still there.
+          KEEPER_SELECTOR=$(kubectl get deployment "$KEEPER_NAME" -n "$NAMESPACE" -o json \
+            | jq -r '.spec.selector.matchLabels | to_entries | map("\(.key)=\(.value)") | join(",")')
+          SELECTORS=("$OPERATOR_LABELS" "couchbase_cluster=$CLUSTER_NAME" "$KEEPER_SELECTOR")
+          for SELECTOR in "${SELECTORS[@]}"; do
+            [ -z "$(kubectl get pod -n "$NAMESPACE" -l "$SELECTOR" -o name)" ] && continue
+            echo "Waiting up to $WAIT for pods with $SELECTOR to go away ..."
+            if ! kubectl wait pod -n "$NAMESPACE" -l "$SELECTOR" --for=delete --timeout="$WAIT"; then
+              echo "Pods with $SELECTOR still present after $WAIT, force-deleting them."
+              kubectl delete pod -n "$NAMESPACE" -l "$SELECTOR" --force --grace-period=0 --ignore-not-found
+            fi
+          done
+
+          LEFT=""
+          for SELECTOR in "${SELECTORS[@]}"; do
+            LEFT="$LEFT$(kubectl get pod -n "$NAMESPACE" -l "$SELECTOR" -o name)"
+          done
+          if [ -n "$LEFT" ]; then
+            echo "ERROR: pods still present, the restore is not safe:"
+            echo "$LEFT"
+            exit 1
+          fi
+          echo "Cluster $CLUSTER_NAME, its operator and its keeper are stopped. Kasten can restore."
+
   restorePosthook:
     phases:
     - func: KubeTask
       name: resumeCluster
       args:
         namespace: kasten-io
-        image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:8.5.4
+        image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
         command:
         - /bin/bash
         - -c
@@ -86,19 +179,31 @@ actions:
             --type=merge \
             -p '{"spec":{"paused":false}}'
 
-          echo "Waiting for CouchbaseCluster to become Available ..."
+          # Do not trust the Available condition alone: right after a restore it still holds
+          # the value saved before the restore, until the operator reconciles the cluster.
+          # Wait for the Couchbase pods instead. A Couchbase pod is Ready only when the
+          # operator sets its readiness gate (pod.couchbase.com/readiness) and port 8091
+          # answers, so this is a fresh signal.
+          SIZE=$(kubectl get couchbasecluster "$CLUSTER_NAME" -n "$NAMESPACE" \
+            -o jsonpath='{range .spec.servers[*]}{.size}{"\n"}{end}' | awk '{s+=$1} END {print s+0}')
+          echo "Waiting up to 10 minutes for $SIZE Ready Couchbase pod(s) ..."
+          READY=0
           for i in $(seq 1 60); do
+            READY=$(kubectl get pod -n "$NAMESPACE" -l "couchbase_cluster=$CLUSTER_NAME" \
+              -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' \
+              | grep -c '^True$' || true)
             STATUS=$(kubectl get couchbasecluster "$CLUSTER_NAME" -n "$NAMESPACE" \
               -o jsonpath='{.status.conditions[?(@.type=="Available")].status}')
-            echo "  Attempt $i/60: Available=$STATUS"
-            if [ "$STATUS" = "True" ]; then
-              echo "Cluster is Available."
+            echo "  Attempt $i/60: Ready pods=$READY/$SIZE Available=$STATUS"
+            if [ "$READY" -ge "$SIZE" ] && [ "$STATUS" = "True" ]; then
+              echo "Cluster is Available, all its pods are Ready."
               break
             fi
             sleep 10
           done
-          if [ "$STATUS" != "True" ]; then
-            echo "ERROR: Cluster did not become Available within 10 minutes."
+          if [ "$READY" -lt "$SIZE" ] || [ "$STATUS" != "True" ]; then
+            echo "ERROR: after 10 minutes, $READY of $SIZE Couchbase pod(s) are Ready and Available=$STATUS."
+            echo "The data was not replayed. Check the operator log and the pods, then run the restore again."
             exit 1
           fi
 
@@ -122,17 +227,27 @@ actions:
           # The CouchbaseCluster status transitions to Available before the node is fully
           # ready to accept client connections. Wait for the REST API to respond before
           # attempting cbbackupmgr restore.
+          # Without this check, a timeout here would only show up as the next command failing
+          # with "failed to bootstrap client ... check username and password", which points
+          # to the wrong cause.
+          REST_URL="http://$(echo "$CLUSTER" | sed 's|couchbase://||'):8091/pools/default"
           echo "Waiting for Couchbase REST API to be ready ..."
+          REST_READY=false
           for i in $(seq 1 30); do
-            if curl -sf -u "$USERNAME:$PASSWORD" \
-                "http://$(echo $CLUSTER | sed 's|couchbase://||'):8091/pools/default" \
-                -o /dev/null 2>/dev/null; then
+            if curl -sf -u "$USERNAME:$PASSWORD" "$REST_URL" -o /dev/null 2>/dev/null; then
               echo "  Attempt $i/30: REST API is ready."
+              REST_READY=true
               break
             fi
             echo "  Attempt $i/30: not ready yet, waiting 10s ..."
             sleep 10
           done
+          if [ "$REST_READY" != "true" ]; then
+            CODE=$(curl -s -o /dev/null -w '%{http_code}' -u "$USERNAME:$PASSWORD" "$REST_URL" || true)
+            echo "ERROR: the Couchbase REST API ($REST_URL) did not answer within 5 minutes (last HTTP code: $CODE; 000 means no connection, 401 means wrong credentials)."
+            echo "The data was not replayed. Run the restore again when the cluster is up."
+            exit 1
+          fi
 
           # Remove any stale lockfile and temp dir left by a previous process.
           # cbbackupmgr writes lock.lk and .tmp/<pid>-<token>/ at archive root.

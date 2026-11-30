@@ -19,8 +19,9 @@ d.agenda([
     "Why not a filesystem snapshot of the data volumes",
     "Why a permanent repository PVC, not a temporary one",
     "The RWX storage requirement",
-    "Backup and restore flow",
-    "Blueprint actions",
+    "Backup flow",
+    "Restore flow: no manual step on Kasten 9.0.10+",
+    "Blueprint actions and tested versions",
 ])
 
 d.hero(
@@ -98,9 +99,6 @@ d.flow(
          "Both the Elasticsearch data\nPVCs and the snapshot\nrepository PVC"),
         ('file_list', "backupPosthook",
          "Logs the final snapshot\nstatus, once the CSI\nsnapshots have been taken"),
-        ('loop_left', "restorePosthook",
-         "Resumes ECK, waits for\nhealth, then runs the native\nES restore from "
-         "kasten-snapshot"),
     ],
     note=("The prehook deletes the previous snapshot first.",
           "It removes the earlier kasten-snapshot before taking a new one, which makes "
@@ -109,9 +107,31 @@ d.flow(
           "snapshot at a time; see elasticsearch-eck-minio-example for the variant that "
           "keeps one snapshot per restore point."))
 
+d.flow(
+    "Restore flow",
+    "In-place restore on Kasten 9.0.11: no manual step before the restore",
+    [
+        ('settings_gear', "restorePrehook",
+         "Pauses ECK on the CR,\nscales the StatefulSets to 0,\nwaits until no pod is "
+         "left\n(fails after 5 min)"),
+        ('shield_check', "KASTEN REPLACES THE PVCs",
+         "No pod holds the old PVCs.\nKasten then scales the\nStatefulSet back to 3:\n"
+         "pods start on restored data"),
+        ('loop_left', "restorePosthook",
+         "Sets the CR as owner of\nthe StatefulSet again,\nremoves the pause\nannotation, waits for health"),
+        ('file_list', "NATIVE ES RESTORE",
+         "Closes the indices and\nrestores them from\nkasten-snapshot"),
+    ],
+    note=("The hook runs only when the CR exists in the target namespace.",
+          "After a namespace loss, or for a restore into another namespace, Kasten does "
+          "not call it, and there is nothing to prepare: no pod uses the old PVCs. Kasten "
+          "restores the StatefulSet without its owner; without the owner, the next backup "
+          "skips this blueprint and takes no native snapshot, so the posthook sets it "
+          "back."))
+
 d.table_slide(
     "Versions and blueprint actions",
-    "Restore needs manual preparation: pause ECK reconciliation and scale the cluster down",
+    "restorePrehook replaces the manual preparation before a restore (Kasten 9.0.10+)",
     ["Action", "What it does"],
     [
         ("backupPrehook",
@@ -121,24 +141,28 @@ d.table_slide(
         ("backupPosthook",
          "Logs the final snapshot status, after Kasten has taken CSI snapshots of all "
          "PVCs."),
+        ("restorePrehook",
+         "Kasten 9.0.10+, in-place restore only. Sets common.k8s.elastic.co/pause=true "
+         "on the CR; scales the cluster's StatefulSets to 0; waits up to 5 minutes for "
+         "all Elasticsearch pods to be deleted, and fails if they are not."),
         ("restorePosthook",
-         "Removes the pause annotation to resume ECK reconciliation; waits for the "
+         "Sets the CR as owner again on the StatefulSets, Services and PDBs (Kasten "
+         "restores them without one); removes the pause annotation to resume ECK reconciliation; waits for the "
          "cluster to reach green or yellow health; registers the repository on the "
          "restored repo PVC; closes existing indices; runs the native ES restore from "
          "kasten-snapshot and waits for completion."),
     ],
     col_widths=[2.8, 9.5],
-    row_heights=[0.5, 1.2, 0.65, 1.55],
+    row_heights=[0.5, 0.9, 0.5, 0.9, 1.4],
     body_size=10.5,
     cards=[
         ('file_list', "TESTED VERSIONS", [
-            "Kubernetes 1.32 on EKS, Kasten 8.5.2, ECK operator (eck-operator) 2.16.1, "
-            "Elasticsearch 8.17.0."]),
-        ('error_warning', "MANUAL PRE-RESTORE STEPS", [
-            "Pause ECK reconciliation and scale all Elasticsearch nodes down before "
-            "triggering the restore, otherwise the operator races Kasten for the PVCs. "
-            "The restorePosthook removes the pause annotation again once the volumes "
-            "are back."]),
+            "Kubernetes 1.33 on EKS, Kasten 9.0.11, ECK operator (eck-operator) 2.16.1, "
+            "Elasticsearch 8.17.0 (3 nodes), ebs-sc, kasten-tools:9.0.11."]),
+        ('error_warning', "KASTEN BEFORE 9.0.10", [
+            "The restorePrehook action is ignored. Pause ECK and scale the Elasticsearch "
+            "StatefulSets to 0 by hand before the restore, as the README shows; "
+            "restorePosthook removes the pause annotation again."]),
     ])
 
 d.ending("THE NATIVE SNAPSHOT IS THE RESTORE ARTEFACT",

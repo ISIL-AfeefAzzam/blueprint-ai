@@ -12,7 +12,7 @@ spec:
   imageName: quay.io/enterprisedb/postgresql:16.10
   storage:
     size: 1Gi
-    storageClass: managed-csi
+    storageClass: ebs-sc
   walStorage:
     size: 1Gi
-    storageClass: managed-csi
+    storageClass: ebs-sc
