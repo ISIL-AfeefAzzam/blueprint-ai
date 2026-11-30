@@ -14,7 +14,7 @@ admission controller, the keeper and the Couchbase pods (Kasten 9.0.10 and later
 [Restore](#restore)). Kasten then restores the PVCs and the Deployments from the restore point.
 The `restorePosthook` then:
 1. Resumes the CouchbaseCluster (`spec.paused=false`)
-2. Waits for the cluster to become `Available`
+2. Waits for the Couchbase pods to be `Ready` and the cluster to be `Available`, then for the REST API
 3. Runs `cbbackupmgr restore` from the keeper pod to replay all backup data into Couchbase
 
 **Why this pattern?**
@@ -203,8 +203,8 @@ kubectl apply -f blueprintbinding.yaml
 | `backupPrehook` | `cbBackup` | `KubeExec` | Creates backup repo if absent; runs `cbbackupmgr backup` (full on first run, incremental on subsequent runs) inside the keeper pod. Uses `$USERNAME`, `$PASSWORD`, `$CLUSTER` env vars injected into the keeper container. Calls `sync` after backup completes to flush the OS page cache to the EBS volume — without this, cbbackupmgr's sqlite index files may be 0-byte on the snapshot, causing "invalid Rift index" errors on restore. |
 | `backupPosthook` | `cbVerify` | `KubeExec` | Runs `cbbackupmgr info` to confirm the backup was written to the PVC before Kasten takes the PVC snapshot. |
 | `restorePrehook` | `stopCluster` | `KubeTask` | **Kasten 9.0.10+.** Runs before Kasten changes anything, and only if the keeper Deployment exists in the target namespace. Derives the cluster name from the keeper name, then: (1) sets `spec.paused=true` on the CouchbaseCluster while the admission controller still runs; (2) scales the operator and the admission controller Deployments to 0; (3) scales the keeper to 0; (4) deletes the Couchbase pods; (5) waits up to 180 s for each group of pods to go away, force-deletes what is left, and **exits 1 if a pod is still there**. Idempotent: on a second run, a cluster already paused, Deployments already at 0 and pods already gone are accepted. |
-| `restorePosthook` | `resumeCluster` | `KubeTask` | Derives the cluster name from the keeper Deployment name (strips `-keeper` suffix), patches `spec.paused=false`, then polls until the cluster is `Available`. |
-| `restorePosthook` | `cbRestore` | `KubeExec` | Polls the Couchbase REST API until it accepts connections (cluster `Available` status does not guarantee the REST API is ready). Clears stale archive locks, then runs `cbbackupmgr restore --force-updates --restore-partial-backups --purge` from the keeper pod. `--purge` clears any incomplete restore-progress state left in the backup PVC by a previous failed attempt. Uses `$USERNAME`, `$PASSWORD`, `$CLUSTER` env vars from the keeper container. |
+| `restorePosthook` | `resumeCluster` | `KubeTask` | Derives the cluster name from the keeper Deployment name (strips `-keeper` suffix), patches `spec.paused=false`, then polls (up to 10 min) until **every Couchbase pod is `Ready`** and the cluster is `Available`. The pod check matters: right after a restore, `Available` still holds the value saved before the restore. A Couchbase pod is `Ready` only when the operator sets its readiness gate and port 8091 answers. **Exits 1** with a clear message if that does not happen. |
+| `restorePosthook` | `cbRestore` | `KubeExec` | Polls the Couchbase REST API until it accepts connections (up to 5 min), and **exits 1** with the last HTTP code if it never does (`000`: no connection, `401`: wrong credentials). Clears stale archive locks, then runs `cbbackupmgr restore --force-updates --restore-partial-backups --purge` from the keeper pod. `--purge` clears any incomplete restore-progress state left in the backup PVC by a previous failed attempt. Uses `$USERNAME`, `$PASSWORD`, `$CLUSTER` env vars from the keeper container. |
 
 ---
 
@@ -270,8 +270,10 @@ are in the restore point. An in-place restore runs in this order:
 2. **Kasten** replaces the PVCs with the ones from the restore point, and restores the
    Deployments with their original replica counts. The operator and the admission controller
    start again.
-3. **`restorePosthook`** sets `spec.paused=false`, waits for the cluster to be `Available`, then
-   replays the backup with `cbbackupmgr restore` from the keeper.
+3. **`restorePosthook`** sets `spec.paused=false`, waits for the Couchbase pods to be `Ready`, then
+   for the REST API, then replays the backup with `cbbackupmgr restore` from the keeper. If a
+   wait runs out, or `cbbackupmgr restore` fails, the phase fails and the `RestoreAction` is
+   `Failed`: a restore that did not replay the data never reports `Complete`.
 
 No manual step is needed. Start the restore from the Kasten dashboard, or:
 
@@ -328,11 +330,38 @@ Restore completed successfully.
 Completed phase cbRestore
 ```
 
-> **`Available=True` in `resumeCluster` does not prove much.** In both restores, `resumeCluster`
-> saw `Available=True` at its first attempt: the CouchbaseCluster status still held the value from
-> before the restore, because the operator had not reconciled the cluster yet. The wait that
-> matters is the REST API wait in `cbRestore` (30 attempts, 10 s apart). If your cluster takes
-> more than 5 minutes to start, increase that loop.
+> **`Available=True` alone does not prove much.** In the restores above, `resumeCluster` saw
+> `Available=True` at its first attempt: the CouchbaseCluster status still held the value from
+> before the restore, because the operator had not reconciled the cluster yet. The REST API wait in
+> `cbRestore` was then the only real wait. `resumeCluster` now also waits for the Couchbase pods to
+> be `Ready`.
+
+#### After the change to `restorePosthook` (Kasten 9.0.11, EKS 1.33)
+
+Two more in-place restores in a row of the same restore point, with no manual step. Before each
+one, we deleted `user:alice` and changed the `role` of `user:bob`.
+
+| | Restore 3 | Restore 4 |
+|---|---|---|
+| `resumeCluster` | 8 attempts. `Ready pods=0/1` while `Available` was still `True` from before the restore, then `Ready pods=1/1 Available=True` | 10 attempts, same picture |
+| `cbRestore` REST API wait | Ready at attempt 1 | Ready at attempt 1 |
+| `RestoreAction` | `Complete`, 210 s | `Complete`, 203 s |
+| After the restore | 3 documents back as they were | Same |
+| Backup after the restores | `cbBackup` and `cbVerify` ran, `RunAction` `Complete` | |
+
+What makes the restore fail, tested by running `cbbackupmgr restore` by hand in the keeper:
+
+| Situation | Result |
+|---|---|
+| Cluster host unreachable | Exit code 1, `failed to bootstrap client: failed to connect to any host(s)` |
+| Wrong password | Exit code 1, the same message |
+| Bucket missing in Couchbase | Exit code 1, transfer status `Failed` |
+| Bucket created a second before (still warming up) | Waits by itself, then `Restore completed successfully` |
+| REST API never answers (new check in `cbRestore`) | Exit code 1, `ERROR: the Couchbase REST API (...) did not answer within 5 minutes (last HTTP code: 000 ...)` |
+
+So `cbbackupmgr restore` already failed the phase in these cases. Before the change, the REST
+wait ran out silently, and the failure only showed after 5 minutes as a "check username and
+password" message, which points to the wrong cause.
 
 ### When the hook does not run
 

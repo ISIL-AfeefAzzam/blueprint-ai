@@ -179,19 +179,31 @@ actions:
             --type=merge \
             -p '{"spec":{"paused":false}}'
 
-          echo "Waiting for CouchbaseCluster to become Available ..."
+          # Do not trust the Available condition alone: right after a restore it still holds
+          # the value saved before the restore, until the operator reconciles the cluster.
+          # Wait for the Couchbase pods instead. A Couchbase pod is Ready only when the
+          # operator sets its readiness gate (pod.couchbase.com/readiness) and port 8091
+          # answers, so this is a fresh signal.
+          SIZE=$(kubectl get couchbasecluster "$CLUSTER_NAME" -n "$NAMESPACE" \
+            -o jsonpath='{range .spec.servers[*]}{.size}{"\n"}{end}' | awk '{s+=$1} END {print s+0}')
+          echo "Waiting up to 10 minutes for $SIZE Ready Couchbase pod(s) ..."
+          READY=0
           for i in $(seq 1 60); do
+            READY=$(kubectl get pod -n "$NAMESPACE" -l "couchbase_cluster=$CLUSTER_NAME" \
+              -o jsonpath='{range .items[*]}{.status.conditions[?(@.type=="Ready")].status}{"\n"}{end}' \
+              | grep -c '^True$' || true)
             STATUS=$(kubectl get couchbasecluster "$CLUSTER_NAME" -n "$NAMESPACE" \
               -o jsonpath='{.status.conditions[?(@.type=="Available")].status}')
-            echo "  Attempt $i/60: Available=$STATUS"
-            if [ "$STATUS" = "True" ]; then
-              echo "Cluster is Available."
+            echo "  Attempt $i/60: Ready pods=$READY/$SIZE Available=$STATUS"
+            if [ "$READY" -ge "$SIZE" ] && [ "$STATUS" = "True" ]; then
+              echo "Cluster is Available, all its pods are Ready."
               break
             fi
             sleep 10
           done
-          if [ "$STATUS" != "True" ]; then
-            echo "ERROR: Cluster did not become Available within 10 minutes."
+          if [ "$READY" -lt "$SIZE" ] || [ "$STATUS" != "True" ]; then
+            echo "ERROR: after 10 minutes, $READY of $SIZE Couchbase pod(s) are Ready and Available=$STATUS."
+            echo "The data was not replayed. Check the operator log and the pods, then run the restore again."
             exit 1
           fi
 
@@ -215,17 +227,27 @@ actions:
           # The CouchbaseCluster status transitions to Available before the node is fully
           # ready to accept client connections. Wait for the REST API to respond before
           # attempting cbbackupmgr restore.
+          # Without this check, a timeout here would only show up as the next command failing
+          # with "failed to bootstrap client ... check username and password", which points
+          # to the wrong cause.
+          REST_URL="http://$(echo "$CLUSTER" | sed 's|couchbase://||'):8091/pools/default"
           echo "Waiting for Couchbase REST API to be ready ..."
+          REST_READY=false
           for i in $(seq 1 30); do
-            if curl -sf -u "$USERNAME:$PASSWORD" \
-                "http://$(echo $CLUSTER | sed 's|couchbase://||'):8091/pools/default" \
-                -o /dev/null 2>/dev/null; then
+            if curl -sf -u "$USERNAME:$PASSWORD" "$REST_URL" -o /dev/null 2>/dev/null; then
               echo "  Attempt $i/30: REST API is ready."
+              REST_READY=true
               break
             fi
             echo "  Attempt $i/30: not ready yet, waiting 10s ..."
             sleep 10
           done
+          if [ "$REST_READY" != "true" ]; then
+            CODE=$(curl -s -o /dev/null -w '%{http_code}' -u "$USERNAME:$PASSWORD" "$REST_URL" || true)
+            echo "ERROR: the Couchbase REST API ($REST_URL) did not answer within 5 minutes (last HTTP code: $CODE; 000 means no connection, 401 means wrong credentials)."
+            echo "The data was not replayed. Run the restore again when the cluster is up."
+            exit 1
+          fi
 
           # Remove any stale lockfile and temp dir left by a previous process.
           # cbbackupmgr writes lock.lk and .tmp/<pid>-<token>/ at archive root.
