@@ -448,7 +448,13 @@ The rules:
    the restore point after the hook, which overwrites a change the hook made to them. A change to
    something outside the restore point (an operator in its own namespace) stays, and the posthook
    must undo it — including after a failed restore, which the README must say how to recover from.
-5. **Keep the manual steps in the README for older Kasten versions**, marked *"only on Kasten
+5. **Run two in-place restores in a row**, with no manual step in between. A StatefulSet that
+   Kasten restores has **no `ownerReference`** (observed on `9.0.11` with mariadb-operator), and
+   the operator does not always add it back. A hook that only deletes the CR and waits for
+   garbage collection passes the first restore (the objects were created by the operator) and
+   times out on the second (they were created by Kasten). Delete what the CR used to own by
+   label, scoped to the bound resource, instead of waiting for the owner to take it away.
+6. **Keep the manual steps in the README for older Kasten versions**, marked *"only on Kasten
    before 9.0.10"*. An older Kasten ignores the action, so adding it does not break the blueprint
    there. Re-run Steps 2–5 on 9.0.10+ and update the versions table: an untested hook is not a
    removed manual step.

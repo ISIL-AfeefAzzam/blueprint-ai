@@ -385,6 +385,7 @@ kubectl logs -n kasten-io -l component=kanister --tail=5000 \
 | Test | Result |
 |---|---|
 | In-place restore. The `Cluster` CR, both pods and both PVCs exist. No manual step. | `restorePrehook` ran once: the CR, pods and PVCs were gone after 11 s. Kasten then restored the replica PVC and the CR. `restorePosthook` waited 43 s for `Ready`. `RestoreAction` `Complete` in 97 s. The 5 rows are back. |
+| Two in-place restores in a row, with no manual step in between | Both `Complete` in 131 s, 5 rows back each time. Kasten restores the PVC without an `ownerReference`, but the CNPG operator adds it back (owner `Cluster`), so the second hook also finds its PVCs deleted by the operator. |
 | Restore after deleting the `Cluster` CR by hand (the path for Kasten before 9.0.10) | `restorePrehook` was not called (the CR did not exist), and nothing failed. `restorePosthook` ran. `RestoreAction` `Complete` in 79 s. The 5 rows are back. |
 
 Not tested: the hook failure path (pods or PVCs still there after 10 minutes), and a restore after

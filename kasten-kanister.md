@@ -308,6 +308,15 @@ and the [phase lifecycle](https://docs.kasten.io/latest/kanister/reference/phase
   the hook is overwritten when Kasten restores that resource from the restore point. Something the
   hook changes on a resource that is **not** in the restore point (for example, an operator in
   another namespace) stays as the hook left it, and `restorePosthook` must undo it.
+- **Objects that Kasten restores have no `ownerReference`.** Observed on `9.0.11`: a StatefulSet
+  restored by Kasten (mariadb-operator) had none, and the operator did not add it back. After one
+  Kasten restore, deleting the CR no longer removes it. A hook that deletes the CR and waits for
+  garbage collection passed the first in-place restore and timed out on the second. Delete the
+  owned objects by label in the hook, and test two in-place restores in a row. Operators differ:
+  CNPG puts the `ownerReference` back on the PVC that Kasten restored, and two in-place restores
+  in a row worked with a hook that only waits for garbage collection (see
+  [cnpg-example](cnpg-example/)). See
+  [mariadb-community-operator-standalone-example](mariadb-community-operator-standalone-example/).
 - It uses the `timeout.blueprintResourceHooks` timeout (20 minutes by default).
 
 > **Any action name other than the recognized ones above is silently ignored by Kasten.**
