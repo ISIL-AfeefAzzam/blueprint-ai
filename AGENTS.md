@@ -818,7 +818,7 @@ Kasten creates and destroys ActionSets automatically — do not query them.
 
 ```bash
 # Kanister controller (blueprint execution)
-kubectl logs -n kasten-io -l app=kanister-svc --tail=100
+kubectl logs -n kasten-io -l run=kanister-svc --tail=100   # label checked on Kasten 9.0.11
 
 # Executor service (primary debug target)
 kubectl logs -n kasten-io -l component=executor --tail=10000 -f
