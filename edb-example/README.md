@@ -12,13 +12,33 @@ blueprint reads those marks and runs those commands.
 
 | Component | Version |
 |---|---|
-| Kubernetes | `1.31.6` (OpenShift `4.18.6`) |
-| Kasten | `9.0.5` |
-| EDB operator (OperatorHub CSV) | `cloud-native-postgresql.v1.25.9` (certified operator) |
-| EDB operator image actually run | `quay.io/enterprisedb/cloud-native-postgresql:1.25.4` (see [Operator image](#operator-image-on-a-cluster-without-an-edb-subscription)) |
+| Kubernetes | `1.33.13` (EKS) |
+| Kasten | `9.0.11` (Helm) |
+| EDB operator | `1.25.4`, public manifest `postgresql-operator-1.25.4.yaml` ([Option B](#installing-the-edb-operator)), image `quay.io/enterprisedb/cloud-native-postgresql:1.25.4` |
 | PostgreSQL | `16.10` (`quay.io/enterprisedb/postgresql:16.10`) |
-| Tool image | `ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.5` |
-| Storage class | `managed-csi` (Azure Disk CSI) |
+| Tool image | `ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11` |
+| Storage class | `ebs-sc` (AWS EBS CSI, gp3), `VolumeSnapshotClass` `ebs-vsc` |
+
+The blueprint was first developed on OpenShift `4.18.6` with Kasten `9.0.5`, the operator from
+OperatorHub ([Option A](#installing-the-edb-operator)) and the `managed-csi` Azure Disk storage
+class. The `restorePrehook` and the [test results](#test-results) below are from the versions
+in the table.
+
+> ⚠️ **On a cluster that already runs EDB clusters, read this before you apply anything.**
+> `kubectl apply -f blueprint.yaml` **replaces** any blueprint named `edb-hooks` in `kasten-io`.
+> And [blueprintbinding.yaml](blueprintbinding.yaml) binds the blueprint to EDB `Cluster`
+> resources **in every namespace**: from then on, every backup of any of those clusters fences an
+> instance, and every in-place restore of one **deletes its `Cluster` first**
+> (`restorePrehook`). On a shared cluster, either limit the binding to your namespace, or rename
+> the blueprint (and the `blueprintRef` of the binding):
+>
+> ```yaml
+> # blueprintbinding.yaml, inside spec.resources.matchAll
+>       - namespace:
+>           operator: In
+>           values:
+>             - edb-test
+> ```
 
 ---
 
@@ -139,6 +159,7 @@ blueprint agree.
 |---|---|
 | `backupPrehook` | Finds the elected instance, runs the operator's pre-backup command to fence it, checks that the fence really took effect (the `Cluster` lists the instance **and** `postmaster.pid` is gone), logs the `pg_controldata` cluster state, then runs `sync` in that pod. Fails the backup if the add-on is not enabled. |
 | `backupPosthook` | Runs the operator's post-backup command to unfence the instance, waits up to a minute for the operator to drop it from the fence list, and removes it by hand if it is still there. |
+| `restorePrehook` | Runs before Kasten changes anything, only for an in-place restore (the `Cluster` exists in the target namespace). Deletes the `Cluster`, then deletes the pods and PVCs labelled `k8s.enterprisedb.io/cluster=<name>` that are still there, and waits up to 10 minutes until the `Cluster`, its pods and its PVCs are all gone. Kasten then restores into an empty namespace. Safe to run again: on a retry it finds nothing to delete. |
 | `restorePosthook` | Removes the fencing annotation from the restored `Cluster` if it carries one, then waits for the cluster to report a ready instance. |
 
 ### Why `backupPrehook` ends with `sync`
@@ -195,7 +216,8 @@ EDB the same way (rename the API group and the labels).
 You need an EDB operator that watches your application namespace. Pick whichever of these matches
 your situation.
 
-**Option A — OpenShift OperatorHub (what we used).** The operator is a Red Hat certified operator
+**Option A — OpenShift OperatorHub (used for the first version of this blueprint, on Kasten
+9.0.5).** The operator is a Red Hat certified operator
 named `cloud-native-postgresql`:
 
 ```bash
@@ -226,27 +248,41 @@ spec:
 EOF
 ```
 
-**Option B — plain manifest or Helm, outside OLM.** This is EDB's own documented path and the one
-to use on a cluster that is not OpenShift. **We did not run it on this cluster** (see the warning
-below), so treat the exact version numbers as illustrative:
+**Option B — plain manifest, outside OLM (what we used for the tests on Kasten 9.0.11).** This is
+EDB's own documented path, and the one to use on a cluster that is not OpenShift. With no EDB
+subscription, use the `1.25.4` manifest: it points at the public `quay.io/enterprisedb` image, so
+it installs with no pull secret and nothing to patch.
 
 ```bash
-# Manifest install, cluster-wide
-kubectl apply -f https://get.enterprisedb.io/cnp/postgresql-operator-1.25.9.yaml
-
-# or Helm
-helm repo add edb https://enterprisedb.github.io/edb-postgres-for-kubernetes-charts/
-helm upgrade --install edb-pg4k edb/edb-postgres-for-kubernetes \
-  --namespace edb-operator --create-namespace
+kubectl apply --server-side \
+  -f https://get.enterprisedb.io/cnp/postgresql-operator-1.25.4.yaml
+kubectl rollout status deploy/postgresql-operator-controller-manager \
+  -n postgresql-operator-system --timeout=180s
 ```
 
-Both of these create their own copies of the EDB CRDs.
+What to know about this install:
+
+- It creates its own namespace, **`postgresql-operator-system`**, and the operator watches
+  **every namespace** of the cluster.
+- `--server-side` is required. A plain `kubectl apply` fails on one of the CRDs:
+  `The CustomResourceDefinition "poolers.postgresql.k8s.enterprisedb.io" is invalid: metadata.annotations: Too long: may not be more than 262144 bytes`.
+- Newer manifests are not at the same address. `https://get.enterprisedb.io/cnp/postgresql-operator-1.25.9.yaml`
+  returns `403 AccessDenied`. The 1.25.9 manifest is at `https://get.enterprisedb.io/pg4k/pg4k-1.25.9.yaml`,
+  and it pulls `docker.enterprisedb.com/k8s/edb-postgres-for-cloudnativepg:1.25.9`, which needs an
+  EDB subscription token (see the [next section](#operator-image-on-a-cluster-without-an-edb-subscription)).
+- The Helm chart (`edb/edb-postgres-for-kubernetes` from
+  `https://enterprisedb.github.io/edb-postgres-for-kubernetes-charts/`) also pulls from
+  `docker.enterprisedb.com` by default, with a pull secret built from a token you supply
+  (`image.imageCredentials.password`). **We did not test the Helm install.**
+
+The manifest and the Helm chart both create their own copies of the EDB CRDs.
 
 > ⚠️ **Do not use Option B on a cluster where something else already installed the EDB operator.**
 > The CRDs (`clusters.postgresql.k8s.enterprisedb.io` and the rest) are cluster-wide singletons.
 > A manifest or Helm install overwrites the ones the other operator is using, and if the versions
-> differ it can break the clusters that operator manages. On our cluster CP4D owned them, so we
-> used Option A.
+> differ it can break the clusters that operator manages. On the OpenShift cluster where this
+> blueprint was first developed, CP4D owned them, so we used Option A there. An Option B operator
+> also watches every namespace, so it would try to manage the other operator's clusters too.
 
 **Option C — the operator is already installed (Cloud Pak for Data).** Check before installing
 anything:
@@ -292,6 +328,9 @@ Two things to be careful about:
 
 ### Operator image on a cluster without an EDB subscription
 
+With the Option B `1.25.4` manifest above there is nothing to do: it already uses the public
+image. This section is for Option A.
+
 The certified CSV pulls its operator image from `docker.enterprisedb.com`, which needs an EDB
 subscription token in a secret named `postgresql-operator-pull-secret`. With a subscription you
 create that secret and everything works; nothing below is needed.
@@ -319,19 +358,21 @@ they still point at the subscriber registry the database pods fail to start.
 
 ### Tool image
 
-The blueprint runs `ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.5`, which is Kasten's
+The blueprint runs `ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11`, which is Kasten's
 `kanister-tools` image plus `kubectl` and `jq`. Dockerfile:
 [../images/kasten-tools/Dockerfile](../images/kasten-tools/Dockerfile). Build it yourself with:
 
 ```bash
 docker buildx build --platform linux/amd64,linux/arm64 \
-  --build-arg KASTEN_VERSION=9.0.5 \
-  --build-arg KUBECTL_VERSION=1.31.6 \
-  -t <your-registry>/kasten-tools:9.0.5 --push images/kasten-tools/
+  --build-arg KASTEN_VERSION=9.0.11 \
+  --build-arg KUBECTL_VERSION=1.32.0 \
+  -t <your-registry>/kasten-tools:9.0.11 --push images/kasten-tools/
 ```
 
-The tag must match the Kasten version on your cluster (`kubectl get csv -n kasten-io`, or
-`helm ls -n kasten-io` for a Helm install).
+The tag must match the Kasten version on your cluster (`helm ls -n kasten-io` for a Helm install,
+or `kubectl get csv -n kasten-io` on OpenShift). We used the published image, which CI builds with
+the Dockerfile's default `KUBECTL_VERSION=1.32.0`; kubectl `1.32` is supported against a `1.33`
+cluster (one minor version of difference).
 
 ---
 
@@ -356,15 +397,15 @@ spec:
   imageName: quay.io/enterprisedb/postgresql:16.10
   storage:
     size: 1Gi
-    storageClass: managed-csi
+    storageClass: ebs-sc
   walStorage:
     size: 1Gi
-    storageClass: managed-csi
+    storageClass: ebs-sc
 ```
 
-> **Storage class**: `managed-csi` is the Azure Disk CSI storage class used in our test
-> environment. Replace it with a storage class that supports CSI snapshots on your cluster
-> (for example, `ebs-sc` on AWS, `standard-rwo` on GKE, your own class on bare metal, and so on).
+> **Storage class**: `ebs-sc` is the AWS EBS CSI storage class used in our test environment.
+> Replace it with a storage class that supports CSI snapshots on your cluster
+> (for example, `managed-csi` on AKS, `standard-rwo` on GKE, your own class on bare metal, and so on).
 > The class must have a matching `VolumeSnapshotClass` registered with Kasten.
 > Do **not** use legacy in-tree classes (for example, `gp2` on AWS) — they do not support CSI
 > snapshots.
@@ -421,6 +462,10 @@ kubectl exec -n edb-test edb-cluster-1 -c postgres -- \
 
 ## Deploy the blueprint and the binding
 
+On a cluster that already runs other EDB clusters, read the
+[warning at the top](#versions) first: this replaces any blueprint named `edb-hooks`, and the
+binding matches EDB clusters in every namespace.
+
 ```bash
 kubectl apply -f blueprint.yaml
 kubectl apply -f blueprintbinding.yaml
@@ -439,6 +484,12 @@ if it ever changes:
             - matchLabels:
                 kasten-enterprisedb.io/excluded: "true"
 ```
+
+The policy also **exports** each restore point to the same location profile. The local
+snapshots are `VolumeSnapshot` objects in the application namespace, and the
+`VolumeSnapshotClass` has the `Delete` policy: if the namespace is deleted, they are deleted too.
+Only the exported restore point survives a namespace loss
+([see below](#restore-after-the-namespace-was-deleted)).
 
 ```bash
 sed 's/<LOCATION_PROFILE>/my-s3-bucket/' policy.yaml | kubectl apply -f -
@@ -483,7 +534,7 @@ watch -n2 'kubectl get cluster.postgresql.k8s.enterprisedb.io -n edb-test edb-cl
 Check the blueprint output in the Kanister log:
 
 ```bash
-kubectl logs -n kasten-io -l app=kanister-svc --tail=2000 \
+kubectl logs -n kasten-io -l run=kanister-svc --tail=2000 \
   | grep -o '"Pod_Out":"[^"]*"'
 ```
 
@@ -513,10 +564,17 @@ kubectl exec -n edb-test "$PRIMARY" -c postgres -- \
 # DELETE 3 — two rows left
 ```
 
-### Step 2 — delete the Cluster (manual, required)
+### Step 2 — nothing to do: `restorePrehook` deletes the Cluster
 
-The operator owns the PVC lifecycle, so deleting the `Cluster` stops every pod and removes every
-PVC, leaving the namespace clean for the restore:
+Do **not** delete the `Cluster` by hand. At the start of an in-place restore, Kasten runs
+`restorePrehook`, which deletes the `Cluster`, waits until its pods and PVCs are gone (11 s in
+our tests), and only then lets Kasten restore. Kasten restores the PVCs and the `Cluster` from
+the restore point, so the old ones, still used by running PostgreSQL instances, must be gone
+first.
+
+**Only on Kasten before 9.0.10** (it ignores `restorePrehook`), delete the `Cluster` yourself
+before you trigger the restore. The operator owns the PVC lifecycle, so deleting the `Cluster`
+stops every pod and removes every PVC, leaving the namespace clean for the restore:
 
 ```bash
 kubectl delete cluster.postgresql.k8s.enterprisedb.io edb-cluster -n edb-test
@@ -553,12 +611,14 @@ restore fails **after** restoring the volumes and `restorePosthook` never runs.
 
 ### Step 4 — what happens next, without you doing anything
 
-1. Kasten restores the two elected PVCs and recreates the `Cluster`.
-2. The operator sees an instance PVC that already holds data and **promotes it to primary** — no
+1. `restorePrehook` deletes the `Cluster`, its pods and its PVCs, and waits until they are gone.
+   Kasten calls it only when the `Cluster` exists in the target namespace.
+2. Kasten restores the two elected PVCs and recreates the `Cluster`.
+3. The operator sees an instance PVC that already holds data and **promotes it to primary** — no
    `initdb` runs. In our test `edb-cluster-2`, the fenced replica, came back as the primary.
-3. The operator builds a fresh replica (`edb-cluster-3`) by streaming replication to get back to
+4. The operator builds a fresh replica (`edb-cluster-3`) by streaming replication to get back to
    `instances: 2`.
-4. `restorePosthook` clears any fencing annotation and waits until an instance is ready.
+5. `restorePosthook` clears any fencing annotation and waits until an instance is ready.
 
 ### Step 5 — verify
 
@@ -571,6 +631,55 @@ kubectl exec -n edb-test "$PRIMARY" -c postgres -- \
   psql -U postgres -d kasten_test -c "SELECT * FROM employees ORDER BY id;"
 # expected: 5 rows — Alice, Bob, Carol, David, Eve
 ```
+
+### Restore after the namespace was deleted
+
+`restorePrehook` is **not called** in this case (there is no `Cluster` to delete), and nothing
+needs to be prepared: the namespace is empty. Restore from the **exported** restore point,
+because the local snapshots were deleted with the namespace.
+
+```bash
+kubectl delete namespace edb-test
+
+# The RestorePoint objects went with the namespace; the RestorePointContent remains.
+kubectl get restorepointcontent \
+  -l k10.kasten.io/appNamespace=edb-test,k10.kasten.io/exportType=portableAppData
+kubectl create namespace edb-test
+kubectl create -f - <<EOF
+apiVersion: apps.kio.kasten.io/v1alpha1
+kind: RestorePoint
+metadata:
+  name: edb-restored
+  namespace: edb-test
+spec:
+  restorePointContentRef:
+    name: <RESTORE_POINT_CONTENT_NAME>
+EOF
+```
+
+Then run the RestoreAction of [Step 3](#step-3--trigger-the-restore) with
+`name: edb-restored`. Kasten restores the elected PVCs, the `Cluster`, its Secrets and the
+policy; the operator promotes the restored instance and builds a new replica, as in Step 4.
+
+## Test results
+
+Kasten `9.0.11`, EKS `1.33`, operator `1.25.4`, one `Cluster` with 2 instances and
+`walStorage`, 5 to 7 rows of test data. Every action was started through Kasten (`RunAction`,
+`RestoreAction`), never through a hand-made ActionSet.
+
+| # | Test | Duration | Result |
+|---|---|---|---|
+| 1 | Backup (`RunAction`, local snapshot) | 127 s | `Complete`. `edb-cluster-2` fenced (`shut down in recovery`), flushed, then unfenced. |
+| 2 | 3 rows deleted, then in-place restore, `Cluster` **not** deleted by hand | 85 s | `Complete`. `restorePrehook` deleted the `Cluster`, its 2 pods and 4 PVCs in 11 s. `edb-cluster-2` came back as primary, new replica `edb-cluster-3`. 5 rows back. |
+| 3 | 3 rows deleted again, second in-place restore straight after | 88 s | `Complete`. Same as test 2 (11 s in the hook). 5 rows back. |
+| 4 | Backup after the two restores | 123 s | `Complete`. The hooks ran, on the new elected instance `edb-cluster-3`. |
+| 5 | Backup **and export** to S3, namespace deleted, restore from the exported restore point | 177 s backup + export, 64 s restore | `Complete`. `restorePrehook` was **not** called. The local snapshots had been deleted with the namespace, so the data came from the export. 7 rows back. |
+| 6 | Backup after the restore of test 5 | 139 s | `Complete`. The hooks ran, on the new elected instance `edb-cluster-4`. |
+
+After each Kasten restore, the restored PVCs had the `Cluster` as `ownerReference` again (the
+operator adds it back), and the backups after a restore still ran the hooks. The hook also
+deletes leftover pods and PVCs by label, in case another operator version does not add the
+owner back.
 
 ---
 
@@ -599,8 +708,9 @@ Look for the fencing annotation first — a backup tool that captures the `Clust
 an instance is fenced restores it fenced. `restorePosthook` handles this, but if you restored
 without the blueprint, clear it with the command above.
 
-> On Kasten 9.0.5 the captured manifest did **not** contain the fencing annotation, so this did not
-> happen in our tests. The step is there because EDB documents the failure and because manifest
+> On Kasten 9.0.5 and 9.0.11 the captured manifest did **not** contain the fencing annotation
+> (`Restored cluster carries no fencing annotation` in the log), so this did not happen in our
+> tests. The step is there because EDB documents the failure and because manifest
 > capture timing is not something a blueprint should depend on.
 
 ### The backup succeeds but nothing is fenced
@@ -613,11 +723,22 @@ Two likely causes, in order:
 2. **The add-on is not enabled** on that cluster. Then the prehook fails loudly rather than
    backing up hot, so you would see a failed action rather than a green one.
 
+### An in-place restore fails in `restorePrehook`
+
+The hook gives up after 10 minutes if the `Cluster`, its pods or its PVCs are still there.
+Kasten then retries it, and after the last attempt the `RestoreAction` fails with the hook
+output in `status.error` (we did not cause this failure in our tests). Kasten does not undo what the
+hook already did: the `Cluster` may be gone. Look at what is left
+(`kubectl get pods,pvc -n edb-test -l k8s.enterprisedb.io/cluster=edb-cluster`), usually a PVC
+held by a finalizer or a pod that does not stop, fix it, then run the same `RestoreAction`
+again. If the `Cluster` is already gone, Kasten does not call the hook and restores directly.
+
 ### Reading a failed action
 
 ```bash
 kubectl get backupaction <name> -n edb-test -o jsonpath='{.status.error}'
-kubectl logs -n kasten-io -l app=kanister-svc --tail=2000 | grep -o '"Pod_Out":"[^"]*"'
+kubectl get restoreaction <name> -n edb-test -o jsonpath='{.status.error}'
+kubectl logs -n kasten-io -l run=kanister-svc --tail=2000 | grep -o '"Pod_Out":"[^"]*"'
 ```
 
 ---
@@ -637,7 +758,10 @@ kubectl delete restorepointcontent -l k10.kasten.io/appNamespace=edb-test
 kubectl delete blueprintbinding edb-hooks-binding -n kasten-io
 kubectl delete blueprint edb-hooks -n kasten-io
 
-# operator (Option A install)
+# operator, Option B install (also deletes the EDB CRDs: see the warning below)
+kubectl delete -f https://get.enterprisedb.io/cnp/postgresql-operator-1.25.4.yaml
+
+# operator, Option A install
 kubectl delete subscription cloud-native-postgresql -n edb-operator
 kubectl delete csv -n edb-operator -l operators.coreos.com/cloud-native-postgresql.edb-operator
 kubectl delete namespace edb-operator
@@ -653,10 +777,11 @@ kubectl delete namespace edb-operator
 
 | File | Purpose |
 |---|---|
-| [blueprint.yaml](blueprint.yaml) | the blueprint (`backupPrehook`, `backupPosthook`, `restorePosthook`) |
-| [blueprintbinding.yaml](blueprintbinding.yaml) | binds it to every EDB `Cluster` not carrying its own blueprint annotation |
+| [blueprint.yaml](blueprint.yaml) | the blueprint (`backupPrehook`, `backupPosthook`, `restorePrehook`, `restorePosthook`) |
+| [blueprintbinding.yaml](blueprintbinding.yaml) | binds it to every EDB `Cluster`, in every namespace, not carrying its own blueprint annotation |
 | [edb-cluster.yaml](edb-cluster.yaml) | the test cluster, with the `kasten` add-on enabled |
-| [policy.yaml](policy.yaml) | backup policy with the exclusion filter |
+| [policy.yaml](policy.yaml) | backup policy with the exclusion filter, and an export to the same location profile |
+| [edb.pptx](edb.pptx) | concept deck, built from [ppt-tools/deck.py](ppt-tools/deck.py) |
 
 ---
 

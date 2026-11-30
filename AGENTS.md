@@ -58,6 +58,7 @@ Kasten only recognizes these names. Any other action name is silently ignored.
 | `backupPrehook` | Before PVC snapshots are initiated| Quiesce, or create dump PVC |
 | `backup` | Blueprint manages data movement | **Avoid** — use PVC snapshots |
 | `backupPosthook` | After PVC snapshots are ready | Unquiesce, or delete dump PVC |
+| `restorePrehook` | Before an in-place restore changes anything — **only if the bound resource exists** (Kasten 9.0.10+) | Pause an operator, scale down, remove a conflicting resource |
 | `restore` | Blueprint manages data movement | **Avoid** |
 | `restorePosthook` | After PVC restore | Post-restore init, cache warming |
 
@@ -429,7 +430,42 @@ kubectl get csv -n kasten-io -o jsonpath='{.items[?(@.spec.displayName=="Kasten 
 
 Omit the operator row for workloads deployed without an operator (plain Helm chart only).
 
-Any preparation the operator must perform before triggering a Kasten restore (pausing an operator, scaling down, deleting a CR, and so on) must be documented as manual steps in the `README.md`.
+**Automate the preparation before a restore with `restorePrehook` (Kasten 9.0.10+).** Pausing an
+operator, scaling down, deleting a CR that would conflict, and so on, belong in the blueprint, not
+in a list of manual steps. A reader who restores under pressure skips a step; the hook does not.
+Mechanics and test results are in
+[kasten-kanister.md](kasten-kanister.md#restoreprehook--preparation-before-a-restore-kasten-9010).
+The rules:
+
+1. **It runs only when the bound resource exists in the target namespace.** After a namespace
+   loss, or for a restore into a new namespace, it is not called. Test both cases: the in-place
+   restore (the hook runs) and the restore after deleting the namespace (it does not, and the
+   restore must still work).
+2. **Make it idempotent.** Kasten runs it again on a retry (3 attempts observed on `9.0.11`).
+3. **A failing hook stops the restore before any change**, so fail on purpose when the restore
+   would not be safe. But Kasten does not undo a hook that already ran.
+4. **Undo in `restorePosthook` what Kasten will not restore.** Kasten restores the resources of
+   the restore point after the hook, which overwrites a change the hook made to them. A change to
+   something outside the restore point (an operator in its own namespace) stays, and the posthook
+   must undo it — including after a failed restore, which the README must say how to recover from.
+5. **Run two in-place restores in a row**, with no manual step in between. A StatefulSet that
+   Kasten restores has **no `ownerReference`** (observed on `9.0.11` with mariadb-operator), and
+   the operator does not always add it back. A hook that only deletes the CR and waits for
+   garbage collection passes the first restore (the objects were created by the operator) and
+   times out on the second (they were created by Kasten). Delete what the CR used to own by
+   label, scoped to the bound resource, instead of waiting for the owner to take it away.
+6. **After a restore, run a backup and check that its hooks ran.** A StatefulSet that Kasten
+   restored without its `ownerReference` can make Kasten stop calling the blueprint bound to the
+   CR: the next backup is `Complete`, with no quiesce. Observed on `9.0.11` with the Percona
+   MongoDB operator and with mariadb-operator. If it happens, put the `ownerReference` back in `restorePosthook`, or leave
+   the operator-owned StatefulSets out of the backup so that the operator recreates them.
+7. **Keep the manual steps in the README for older Kasten versions**, marked *"only on Kasten
+   before 9.0.10"*. An older Kasten ignores the action, so adding it does not break the blueprint
+   there. Re-run Steps 2–5 on 9.0.10+ and update the versions table: an untested hook is not a
+   removed manual step.
+
+Any preparation that a hook cannot do (it must happen outside the cluster, or before the bound
+resource exists) must be documented as manual steps in the `README.md`.
 
 **Always include an "Initial prompt" section** at the end of the `README.md`, quoting the prompt
 that started the blueprint. This repository's premise is that blueprints are produced by prompting
@@ -787,7 +823,7 @@ Kasten creates and destroys ActionSets automatically — do not query them.
 
 ```bash
 # Kanister controller (blueprint execution)
-kubectl logs -n kasten-io -l app=kanister-svc --tail=100
+kubectl logs -n kasten-io -l run=kanister-svc --tail=100   # label checked on Kasten 9.0.11
 
 # Executor service (primary debug target)
 kubectl logs -n kasten-io -l component=executor --tail=10000 -f

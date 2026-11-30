@@ -20,7 +20,7 @@ d.agenda([
     "The pattern and the data path",
     "One keeper per cluster: the naming convention",
     "Blueprint actions",
-    "Restore, and the manual pause it needs",
+    "Restore: the hook stops the cluster first",
 ])
 
 d.hero(
@@ -91,14 +91,15 @@ d.table_slide(
     "The convention is required — the blueprint derives the cluster name from the keeper name",
     ["Component", "Version"],
     [
-        ("Kubernetes", "1.32 (EKS)"),
-        ("Kasten", "8.5.4"),
+        ("Kubernetes", "1.33 (EKS)"),
+        ("Kasten", "9.0.11"),
         ("Operator Helm chart", "couchbase-operator-2.90.0"),
         ("Couchbase Operator", "2.9.0"),
         ("Couchbase Server", "7.6.6"),
+        ("Tool image", "kasten-tools:9.0.11"),
     ],
     col_widths=[3.5, 2.35],
-    row_heights=[0.55] * 6,
+    row_heights=[0.55] * 7,
     side=('node_tree', "ONE KEEPER PER CLUSTER",
           "The keeper Deployment and its PVC are named after the cluster they serve, "
           "with a -keeper suffix: cb-example-keeper for the cb-example cluster.\n"
@@ -113,9 +114,13 @@ d.table_slide(
 
 d.table_slide(
     "Blueprint actions",
-    "Four phases across three actions. Deploy the Blueprint and BlueprintBinding in kasten-io.",
+    "Five phases across four actions. Deploy the Blueprint and BlueprintBinding in kasten-io.",
     ["Action / phase", "Function", "What it does"],
     [
+        ("restorePrehook\nstopCluster", "KubeTask",
+         "Kasten 9.0.10+. Pauses the CouchbaseCluster, scales the operator, admission "
+         "controller and keeper to 0, deletes the Couchbase pods, and fails if a pod is "
+         "still there after the timeout — before Kasten changes anything."),
         ("backupPrehook\ncbBackup", "KubeExec",
          "Creates the backup repository if absent, then runs cbbackupmgr backup in the "
          "keeper — full on the first run, incremental after. Calls sync last, to flush "
@@ -125,33 +130,38 @@ d.table_slide(
          "snapshot is taken."),
         ("restorePosthook\nresumeCluster", "KubeTask",
          "Derives the cluster name from the keeper Deployment name, patches "
-         "spec.paused=false, then polls until the cluster reports Available."),
+         "spec.paused=false, then waits until every Couchbase pod is Ready and the "
+         "cluster is Available. Fails the restore if that takes over 10 minutes."),
         ("restorePosthook\ncbRestore", "KubeExec",
-         "Polls the Couchbase REST API until it accepts connections — Available does "
-         "not mean the API is ready — clears stale archive locks, then runs cbbackupmgr "
-         "restore with --force-updates, --restore-partial-backups and --purge."),
+         "Polls the Couchbase REST API (fails after 5 minutes, with the HTTP code), "
+         "clears stale archive locks, then runs cbbackupmgr restore with "
+         "--force-updates, --restore-partial-backups and --purge."),
     ],
     col_widths=[2.6, 1.7, 8.0],
-    row_heights=[0.5, 1.4, 0.8, 1.0, 1.55],
-    body_size=10.5)
+    row_heights=[0.5, 1.0, 1.2, 0.7, 0.85, 1.3],
+    body_size=10)
 
 d.split_dark(
     "Restore",
-    "Pause the cluster.\n", "Then let Kasten work.",
+    "Stop the cluster.\n", "Then let Kasten work.",
     [
-        ("01", "PAUSE THE COUCHBASECLUSTER BY HAND",
-         "If the operator keeps reconciling, it races Kasten's PVC deletion and the "
-         "restore times out. Pause the CouchbaseCluster manually before triggering the "
-         "restore — this is not automated from a hook."),
-        ("02", "THE POSTHOOK PUTS IT BACK",
-         "Once the backup PVC is restored, restorePosthook unpauses the cluster, waits "
-         "for it to become Available, waits again for the REST API, and replays the "
-         "whole backup chain with cbbackupmgr restore."),
+        ("01", "restorePrehook STOPS EVERYTHING",
+         "If the operator keeps reconciling, it races Kasten's PVC replacement and the "
+         "restore times out. The hook pauses the cluster, stops the operator, the "
+         "admission controller and the keeper, and deletes the Couchbase pods. No "
+         "manual step (Kasten 9.0.10+; on older versions, do it by hand)."),
+        ("02", "KASTEN RESTORES THE PVCs AND DEPLOYMENTS",
+         "The replica counts come back from the restore point, so the operator and the "
+         "admission controller start again by themselves."),
+        ("03", "THE POSTHOOK PUTS IT BACK",
+         "restorePosthook unpauses the cluster, waits for the Couchbase pods to be "
+         "Ready, then for the REST API, and replays the whole backup chain with "
+         "cbbackupmgr restore. Any failure fails the restore."),
     ],
-    left_body="Two waits, not one: the cluster reporting Available does not guarantee "
-              "the REST API accepts connections yet. The blueprint polls the API "
-              "separately, because a restore that starts too early fails in a way that "
-              "looks like a data problem rather than a timing one.")
+    left_body="Do not trust Available alone: right after a restore it still holds the "
+              "value saved before the restore. The blueprint waits for Ready pods, then "
+              "for the REST API, and fails with a clear message if either never comes, "
+              "instead of a misleading credentials error five minutes later.")
 
 d.ending("THE KEEPER IS THE BOUNDARY",
          "The operator owns the pods. The keeper owns the backup PVC. Kasten snapshots "

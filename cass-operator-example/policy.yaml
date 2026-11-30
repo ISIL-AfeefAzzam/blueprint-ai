@@ -1,18 +1,23 @@
 # Kasten policy for the Cassandra namespace.
 #
-# It captures the whole namespace: the CassandraDatacenter CR, the StatefulSets the operator
-# created, the superuser Secret and every server-data PVC. The Secret matters — the password
-# hash stored in Cassandra's system_auth keyspace (on the PVCs) must match it after a restore.
+# It captures the namespace: the CassandraDatacenter CR, the superuser Secret and every
+# server-data PVC. The Secret matters — the password hash stored in Cassandra's system_auth
+# keyspace (on the PVCs) must match it after a restore.
 #
-# Do NOT exclude the StatefulSets here, even though they are useless at restore time (the
-# operator regenerates them from the CR, and the restore must exclude them — see README.md).
-# Kasten finds hook blueprints by starting from each WORKLOAD and walking up its owner chain to
-# the topmost owner, the CassandraDatacenter. Without a StatefulSet in the backup there is no
-# workload to start from: backupPrehook never runs, nothing is flushed, and the backup still
-# reports Complete. Verified on Kasten 9.0.6.
+# The StatefulSets are EXCLUDED from the backup. The operator recreates them from the CR, and a
+# StatefulSet restored by Kasten makes the restore wait forever (README.md, behaviour 3). When
+# the restore point holds no StatefulSet, a plain restore needs no filter.
+#
+# Kasten 9.0.11 or later only. Tested on 9.0.11: with the StatefulSets excluded, backupPrehook
+# still ran on the CassandraDatacenter and flushed every node. On Kasten 9.0.6 it did NOT: Kasten
+# found the hook blueprint only from a workload in the backup, so the prehook never ran, nothing
+# was flushed, and the backup still reported Complete. On an older Kasten, remove the
+# statefulsets entry below and exclude the StatefulSets in every RestoreAction instead. Always
+# check the prehook output after a backup (README.md, "Run a backup").
 #
 # The OLM ClusterServiceVersion copies are excluded: OLM puts a copy of every AllNamespaces
 # operator's CSV in each namespace. They belong to the operator namespace, not to this backup.
+# (On a cluster without OLM, as on EKS, this entry matches nothing.)
 #
 # The profile MUST be a Location profile (S3/GCS/Azure Blob), not Infra. Only a Location profile
 # is recorded in the RestorePointContent in a form Kanister can use, which is what allows
@@ -33,6 +38,8 @@ spec:
           namespace: kasten-io
         filters:
           excludeResources:
+            - group: apps
+              resource: statefulsets
             - group: operators.coreos.com
               resource: clusterserviceversions
   selector:
