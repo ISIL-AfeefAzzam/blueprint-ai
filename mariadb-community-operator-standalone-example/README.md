@@ -55,8 +55,9 @@ Advantages:
   Kasten restores the PVC; MariaDB starts up cleanly from the snapshot.
   The `FLUSH TABLES WITH READ LOCK` lock is a session-level in-memory state — it does not
   persist on disk. InnoDB sees a clean checkpoint and starts normally without any unlock step.
-  A `restorePosthook` waits for the operator to reconcile the CR to `Ready` and then
-  verifies the database accepts connections.
+  A `restorePosthook` puts the owner reference back on the restored StatefulSet (see
+  [After a restore](#after-a-restore-the-statefulset-owner)), waits for the operator to
+  reconcile the CR to `Ready`, and then verifies the database accepts connections.
 
 Limitation:
 - Granular restore (single table or database) is not possible — the whole PVC is restored.
@@ -81,7 +82,7 @@ The blueprint is bound to the **MariaDB custom resource** via a BlueprintBinding
 | `backupPrehook` | `FLUSH TABLES WITH READ LOCK; FLUSH LOGS;` — quiesces MariaDB |
 | `backupPosthook` | `UNLOCK TABLES;` — unquiesces after Kasten PVC snapshot is ready |
 | `restorePrehook` | Kasten 9.0.10+, in-place restore only. Deletes the bound MariaDB CR, then (once the CR is gone) the StatefulSet `<name>`, and waits (up to 300 s) until the CR, the StatefulSet and the pod `<name>-0` are gone, so the operator does not recreate the PVC while Kasten replaces it. Fails if they are still there after 300 s. Runs in a `KubeTask` in `kasten-io` with the `kasten-tools` image |
-| `restorePosthook` | WaitV2 until the MariaDB CR reaches `Ready=True`; then runs `SELECT 1` inside the pod to confirm the database accepts connections |
+| `restorePosthook` | 1. `KubeTask` in `kasten-io`: if the StatefulSet `<name>` has no owner reference, sets one to the restored MariaDB CR (its live UID). Without it, the next backups do not call `backupPrehook` / `backupPosthook`. 2. WaitV2 until the MariaDB CR reaches `Ready=True`. 3. `SELECT 1` inside the pod to confirm the database accepts connections |
 
 ## Before a restore: what `restorePrehook` does
 
@@ -113,14 +114,54 @@ reference to the CR, so Kubernetes deletes it with the CR. But a StatefulSet tha
 restored** has no owner reference, and the operator does not add one when it takes the restored
 CR back (seen on Kasten 9.0.11 with operator 25.10.4). So after one Kasten restore, deleting the
 CR alone leaves the StatefulSet and its pod running on the PVC, and a hook that only deleted
-the CR waited 300 s and failed (this happened during the tests). Deleting the StatefulSet only after the CR is gone matters: while the CR exists, the
-operator recreates a deleted StatefulSet.
+the CR waited 300 s and failed (this happened during the tests). Deleting the StatefulSet only
+after the CR is gone matters: while the CR exists, the operator recreates a deleted StatefulSet.
+Since the `restorePosthook` puts the owner reference back (next section), step 2 usually finds
+the StatefulSet already gone. It stays as a safety net, for a StatefulSet restored before this
+fix.
 
 When the MariaDB CR does not exist (the namespace is lost, you restore into a new namespace, or
 you deleted the CR yourself), Kasten does not call `restorePrehook`, and the restore does not
 fail because of it. After a namespace loss or into a new namespace there is nothing to stop. If
-you delete the CR yourself, delete the StatefulSet too and wait for the pod to go (the commands
-in the next section): otherwise a StatefulSet left by an earlier restore keeps the PVC in use.
+you delete the CR yourself, wait for the pod to go. If the StatefulSet is still there (it has no
+owner reference, see the next section), delete it too (the commands in
+[Before a restore on Kasten older than 9.0.10](#before-a-restore-on-kasten-older-than-9010)).
+
+## After a restore: the StatefulSet owner
+
+**Problem.** A StatefulSet that Kasten restores has no owner reference, and the operator does
+not add one back (seen on Kasten 9.0.11 with operator 25.10.4). This has a second effect,
+worse than the one above: **the next backups no longer run the blueprint.** When the
+StatefulSet has no owner, Kasten does not call `backupPrehook` and `backupPosthook` on the MariaDB
+CR. The backup is still `Complete`, with no error and no warning, but MariaDB is not quiesced:
+the snapshot is only crash-consistent, and the MyISAM system tables (`mysql.*`) are not
+protected by the lock.
+
+This was tested: backup, in-place restore, backup. The second backup completed in 1 min 23 s
+with no `backupPrehook` or `backupPosthook` in the `kanister-svc` log.
+
+**What the blueprint does.** The first phase of `restorePosthook` reads the UID of the restored
+MariaDB CR and sets it as the controller owner of the StatefulSet `<name>`, if the StatefulSet
+has no owner. The next backups then run the hooks again, and deleting the CR deletes the
+StatefulSet again (normal garbage collection).
+
+**If you restored with an earlier version of this blueprint**, your StatefulSet may have no
+owner, and your backups may be running without the lock. Check, and repair by hand once:
+
+```bash
+kubectl get statefulset mariadb -n mariadb-test -o jsonpath='{.metadata.ownerReferences}'
+# Empty output: no owner. Set it to the live MariaDB CR:
+CR_UID=$(kubectl get mariadb mariadb -n mariadb-test -o jsonpath='{.metadata.uid}')
+kubectl patch statefulset mariadb -n mariadb-test --type=merge -p \
+  "{\"metadata\":{\"ownerReferences\":[{\"apiVersion\":\"k8s.mariadb.com/v1alpha1\",\"kind\":\"MariaDB\",\"name\":\"mariadb\",\"uid\":\"${CR_UID}\",\"controller\":true,\"blockOwnerDeletion\":true}]}}"
+```
+
+To confirm a backup really quiesced MariaDB, look for the hook output in the `kanister-svc` log
+during the backup:
+
+```bash
+kubectl logs -n kasten-io -l run=kanister-svc --since=15m | grep -E 'Lock acquired|Unquiesce complete'
+```
 
 ### Before a restore on Kasten older than 9.0.10
 
@@ -140,18 +181,34 @@ sleep 5
 
 ## Test results (Kasten 9.0.11, EKS 1.33)
 
-All runs through a Kasten `RunAction` / `RestoreAction` on the same restore point, profile
-`s3-rph` (S3 location profile), local snapshot (no export).
+All runs through a Kasten `RunAction` / `RestoreAction`, profile `s3-rph` (S3 location
+profile), local snapshot (no export).
+
+### Final test: backup and restore in a row, with the current blueprint
+
+Each backup was checked in the `kanister-svc` log for `Lock acquired` and `Unquiesce complete`.
+
+| # | Step | Result |
+|---|---|---|
+| 1 | Backup (fresh deploy, StatefulSet created by the operator) | `Complete` in 1 min 57 s. Hooks ran: `Lock acquired (PID=153)`, `Lock process 153 killed`, `Unquiesce complete` |
+| 2 | In-place restore, blueprint **without** the owner fix | `Complete` in 1 min 25 s. Afterwards the StatefulSet has **no owner** |
+| 3 | Backup | `Complete` in 1 min 23 s, but **no `backupPrehook` / `backupPosthook`** in the log: MariaDB was not quiesced. This is the problem the fix solves |
+| 4 | In-place restore (table dropped before), current blueprint | `Complete` in 1 min 39 s. `restorePrehook`: CR deleted, `statefulset.apps "mariadb" deleted` (it had no owner), all gone after 3 s. `restorePosthook`: `owner reference set on statefulset/mariadb -> MariaDB/mariadb (<uid>)`, UID equal to the restored CR. 3 rows back |
+| 5 | Backup | `Complete` in 1 min 50 s. Hooks ran (`Lock acquired (PID=96)` … `Unquiesce complete`) |
+| 6 | In-place restore (one row deleted before) | `Complete` in 1 min 31 s. `restorePrehook`: CR deleted; the StatefulSet now had an owner and was garbage-collected with the CR (no explicit delete needed). `restorePosthook` set the owner again. 3 rows back |
+| 7 | Backup | `Complete` in 1 min 44 s. Hooks ran (`Lock acquired (PID=120)` … `Unquiesce complete`) |
+| 8 | Restore after deleting only the CR by hand (table dropped before) | The StatefulSet was garbage-collected with the CR. `restorePrehook` **not called**, no error. `Complete` in 1 min 14 s, `restorePosthook` set the owner, 3 rows back |
+| 9 | Backup | `Complete` in 1 min 38 s. Hooks ran (`Lock acquired (PID=107)` … `Unquiesce complete`) |
+| 10 | Manual repair: owner reference removed, then set again with the commands in [After a restore](#after-a-restore-the-statefulset-owner); backup | `Complete` in 1 min 32 s. Hooks ran (`Lock acquired (PID=355)` … `Unquiesce complete`) |
+
+### Earlier runs that shaped the blueprint
 
 | Test | Result |
 |---|---|
-| Backup | `Complete` in 1 min 41 s. `backupPrehook` log: `Lock acquired (PID=229)`; `backupPosthook` log: `Lock process 229 killed`, `Unquiesce complete` |
-| In-place restore, CR present, StatefulSet created by the operator (first restore) | `restorePrehook` ran first: `deleting MariaDB mariadb-test/mariadb before the restore`, then `MariaDB CR, StatefulSet and pod deleted after 4s` (the StatefulSet was garbage-collected with the CR). PVC replaced. The `restorePosthook` then timed out (wrong `apiVersion` in its WaitV2, fixed since; see below) and this restore was cancelled, with the data already restored |
-| In-place restore, CR present, StatefulSet restored by Kasten, hook deleting only the CR | `restorePrehook` failed after 300 s: `ERROR still present after 300s: statefulset.apps/mariadb pod/mariadb-0`. Data not changed, CR deleted. Restore cancelled. This is why the hook now deletes the StatefulSet |
-| In-place restore, CR present, StatefulSet restored by Kasten (current blueprint) | **`Complete` in 1 min 38 s, no manual step.** `restorePrehook`: `mariadb "mariadb" deleted`, `statefulset.apps "mariadb" deleted`, `MariaDB CR, StatefulSet and pod deleted after 3s` (phase done 12 s after the restore started). `restorePosthook`: both phases completed. 3 rows back |
-| Restore after deleting the CR and the StatefulSet by hand | `restorePrehook` **not called**, no error. `Complete` in 1 min 01 s, `restorePosthook` completed, table (dropped before the restore) back with 3 rows |
+| In-place restore, StatefulSet created by the operator, first version of the hook | `restorePrehook`: `MariaDB CR, StatefulSet and pod deleted after 4s` (garbage collection). The `restorePosthook` then timed out (wrong `apiVersion` in its WaitV2, see below); restore cancelled, data already restored |
+| In-place restore, StatefulSet restored by Kasten, hook deleting only the CR | `restorePrehook` failed after 300 s: `ERROR still present after 300s: statefulset.apps/mariadb pod/mariadb-0`. Data not changed, CR deleted. Restore cancelled. This is why the hook also deletes the StatefulSet |
 
-> **Fixed during this test:** the `restorePosthook` WaitV2 used `apiVersion: v1` for the
+> **Fixed during these tests:** the `restorePosthook` WaitV2 used `apiVersion: v1` for the
 > MariaDB CR, but the CRD serves only `v1alpha1`. The wait never saw the CR and failed after
 > 300 s although the CR was `Ready=True`. It now uses `v1alpha1`.
 

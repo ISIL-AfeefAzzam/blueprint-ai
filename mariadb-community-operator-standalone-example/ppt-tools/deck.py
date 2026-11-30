@@ -21,6 +21,7 @@ d.agenda([
     "The operator ownership chain",
     "Blueprint actions",
     "Restore: the hook stops the operator first",
+    "After a restore: the StatefulSet owner",
 ])
 
 d.hero(
@@ -74,8 +75,8 @@ d.flow(
         ('lock_unlock', "backupPosthook",
          "UNLOCK TABLES\n\nNormal operation resumes as\nsoon as the snapshot is\nready"),
         ('checkbox_multiple', "restorePosthook",
-         "Wait for the MariaDB CR to\nreach Ready, then SELECT 1\nto confirm the "
-         "database\naccepts connections"),
+         "Give the StatefulSet its\nowner back, wait for the CR\nto reach Ready, then\n"
+         "SELECT 1"),
     ],
     note=("Why no unlock is needed on the restore side.",
           "FLUSH TABLES WITH READ LOCK is session-level, in-memory state — it never "
@@ -123,8 +124,8 @@ d.table_slide(
          "Kasten 9.0.10+, in-place restore only. Deletes the MariaDB CR, then the "
          "StatefulSet, and waits until the pod is gone (fails after 300 s)."),
         ("restorePosthook",
-         "WaitV2 until the MariaDB CR reports Ready=True, then runs SELECT 1 inside "
-         "the pod to confirm the database accepts connections."),
+         "Sets the restored CR as owner of the StatefulSet if it has none, waits until "
+         "the CR is Ready=True, then runs SELECT 1 in the pod."),
     ],
     col_widths=[2.8, 9.5],
     row_heights=[0.5, 0.75, 0.6, 0.75, 0.75],
@@ -160,13 +161,21 @@ d.split_dark(
          "and would stay). It waits until the pod is gone; it fails after 300 s."),
         ("02", "KASTEN RESTORES THE PVC AND THE CR",
          "Kasten restores the PVC, the StatefulSet and the MariaDB CR. The operator "
-         "takes the CR back and MariaDB starts on the restored PVC — nothing further "
-         "to do."),
+         "takes the CR back and MariaDB starts on the restored PVC. restorePosthook "
+         "then gives the StatefulSet its owner back."),
     ],
     left_body="The operator and Kasten both act on the PVC, so the operator must stop "
               "first. The hook runs only when the CR exists (in-place restore); after a "
               "namespace loss there is nothing to stop. On Kasten before 9.0.10 the "
               "action is ignored: run the same steps by hand (see the README).")
+
+d.hero(
+    "AFTER A RESTORE", "PUT THE OWNER BACK",
+    body="A StatefulSet restored by Kasten has no owner reference. Then the next backups "
+         "skip\nbackupPrehook and backupPosthook: Complete, no error, and no quiesce. "
+         "restorePosthook sets the owner again.",
+    pills=["Tested on Kasten 9.0.11", "Check: Lock acquired in the log", "Repair by hand once if needed"],
+    icon='error_warning', polarity='neg')
 
 d.ending("QUIESCE, SNAPSHOT, UNLOCK",
          "The blueprint holds a lock for a moment. Kasten does everything else.\n"

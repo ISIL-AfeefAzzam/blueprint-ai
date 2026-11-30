@@ -133,9 +133,42 @@ actions:
 
   restorePosthook:
     # Called by Kasten AFTER PVC restore and application manifests are back.
-    # Phase 1 (WaitV2): wait for the MariaDB operator to reconcile the CR to Ready.
-    # Phase 2 (KubeExec): verify the database accepts connections.
+    # Phase 1 (KubeTask): put the ownerReference back on the StatefulSet.
+    # Phase 2 (WaitV2): wait for the MariaDB operator to reconcile the CR to Ready.
+    # Phase 3 (KubeExec): verify the database accepts connections.
     phases:
+      # A StatefulSet restored by Kasten has no ownerReference, and the operator does not
+      # add it back (seen on Kasten 9.0.11, mariadb-operator 25.10.4). Without it, the next
+      # backups complete but Kasten does not call backupPrehook / backupPosthook on the
+      # MariaDB CR: no quiesce, and no error. This phase points the StatefulSet back to the
+      # restored CR (the live UID). Idempotent: it does nothing when an owner is already set.
+      - func: KubeTask
+        name: setStatefulSetOwner
+        args:
+          namespace: kasten-io
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
+          command:
+            - bash
+            - -c
+            - |
+              set -euo pipefail
+              NS="{{ .Object.metadata.namespace }}"
+              NAME="{{ .Object.metadata.name }}"
+              CR_UID="$(kubectl get mariadb "${NAME}" -n "${NS}" -o jsonpath='{.metadata.uid}')"
+              [ -n "${CR_UID}" ] || { echo "restorePosthook: ERROR cannot read MariaDB ${NS}/${NAME}"; exit 1; }
+              # The StatefulSet may not exist yet if the operator has not created it.
+              for i in $(seq 1 60); do
+                kubectl get statefulset "${NAME}" -n "${NS}" -o name --ignore-not-found | grep -q . && break
+                sleep 5
+              done
+              OWNERS="$(kubectl get statefulset "${NAME}" -n "${NS}" -o jsonpath='{.metadata.ownerReferences}')"
+              if [ -z "${OWNERS}" ]; then
+                kubectl patch statefulset "${NAME}" -n "${NS}" --type=merge -p \
+                  "{\"metadata\":{\"ownerReferences\":[{\"apiVersion\":\"k8s.mariadb.com/v1alpha1\",\"kind\":\"MariaDB\",\"name\":\"${NAME}\",\"uid\":\"${CR_UID}\",\"controller\":true,\"blockOwnerDeletion\":true}]}}"
+                echo "restorePosthook: owner reference set on statefulset/${NAME} -> MariaDB/${NAME} (${CR_UID})"
+              else
+                echo "restorePosthook: statefulset/${NAME} already has an owner: ${OWNERS}"
+              fi
       - func: WaitV2
         name: waitForMariaDBReady
         args:
