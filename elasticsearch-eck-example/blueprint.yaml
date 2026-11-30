@@ -42,7 +42,7 @@ actions:
           # Run in app namespace: only curl calls to the ES service (no kubectl needed).
           # Avoids cross-namespace network policy issues.
           namespace: "{{ .Object.metadata.namespace }}"
-          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:8.5.2
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
           command:
             - bash
             - -c
@@ -110,7 +110,7 @@ actions:
             namespace: "{{ .Object.metadata.namespace }}"
         args:
           namespace: "{{ .Object.metadata.namespace }}"
-          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:8.5.2
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
           command:
             - bash
             - -c
@@ -124,6 +124,65 @@ actions:
                 "${ES_URL}/_snapshot/kasten-repo/kasten-snapshot" | \
                 jq -c '.snapshots[0] | {state, indices, shards}'
               echo "=== Kasten has captured all PVCs including the snapshot repo PVC ==="
+
+  restorePrehook:
+    # Called by Kasten BEFORE it changes anything in the namespace (Kasten 9.0.10+), and only
+    # when the Elasticsearch CR already exists in the target namespace (in-place restore).
+    # It does what the README used to list as manual steps:
+    #   1. pause ECK reconciliation on this CR (common.k8s.elastic.co/pause=true), so ECK does
+    #      not scale the StatefulSets back up;
+    #   2. scale every StatefulSet of the cluster to 0;
+    #   3. wait until no Elasticsearch pod of the cluster is left, so no pod holds the old PVCs
+    #      when Kasten replaces them. Exit 1 if pods are still there after the timeout: Kasten
+    #      then stops the restore before any change.
+    # Idempotent: annotate --overwrite and scale to a fixed value can run again on a retry.
+    # The pause annotation is removed by restorePosthook (phase resumeECK).
+    phases:
+      - func: KubeTask
+        name: pauseAndScaleDown
+        args:
+          # Run in kasten-io: uses kubectl on the CR, the StatefulSets and the pods.
+          namespace: kasten-io
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
+          command:
+            - bash
+            - -c
+            - |
+              set -euo pipefail
+              NS="{{ .Object.metadata.namespace }}"
+              NAME="{{ .Object.metadata.name }}"
+              SEL="elasticsearch.k8s.elastic.co/cluster-name=${NAME}"
+              TIMEOUT=300
+
+              echo "=== Elasticsearch restore prehook: pause ECK and scale down ${NS}/${NAME} ==="
+
+              kubectl annotate elasticsearches.elasticsearch.k8s.elastic.co "${NAME}" \
+                -n "${NS}" common.k8s.elastic.co/pause=true --overwrite
+              echo "ECK reconciliation paused for ${NAME}"
+
+              STS=$(kubectl get statefulset -n "${NS}" -l "${SEL}" -o name)
+              if [ -n "${STS}" ]; then
+                kubectl scale -n "${NS}" ${STS} --replicas=0
+              else
+                echo "No StatefulSet found for ${NAME} (nothing to scale)"
+              fi
+
+              echo "Waiting up to ${TIMEOUT}s for the Elasticsearch pods to be deleted"
+              END=$(( $(date +%s) + TIMEOUT ))
+              while true; do
+                PODS=$(kubectl get pod -n "${NS}" -l "${SEL}" -o name)
+                if [ -z "${PODS}" ]; then
+                  echo "No Elasticsearch pod left for ${NAME}"
+                  break
+                fi
+                if [ "$(date +%s)" -ge "${END}" ]; then
+                  echo "ERROR: Elasticsearch pods still present after ${TIMEOUT}s:"
+                  echo "${PODS}"
+                  exit 1
+                fi
+                sleep 5
+              done
+              echo "=== Ready for Kasten to replace the PVCs ==="
 
   restorePosthook:
     # Called by Kasten AFTER PVC restore.
@@ -140,7 +199,7 @@ actions:
         args:
           # Run in kasten-io: uses kubectl to remove the CR annotation.
           namespace: kasten-io
-          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:8.5.2
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
           command:
             - bash
             - -c
@@ -183,7 +242,7 @@ actions:
         args:
           # Run in app namespace: curl-only calls to the ES service, no kubectl.
           namespace: "{{ .Object.metadata.namespace }}"
-          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:8.5.2
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
           command:
             - bash
             - -c
