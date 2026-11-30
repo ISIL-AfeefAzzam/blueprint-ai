@@ -457,7 +457,7 @@ The rules:
 6. **After a restore, run a backup and check that its hooks ran.** A StatefulSet that Kasten
    restored without its `ownerReference` can make Kasten stop calling the blueprint bound to the
    CR: the next backup is `Complete`, with no quiesce. Observed on `9.0.11` with the Percona
-   MongoDB operator. If it happens, put the `ownerReference` back in `restorePosthook`, or leave
+   MongoDB operator and with mariadb-operator. If it happens, put the `ownerReference` back in `restorePosthook`, or leave
    the operator-owned StatefulSets out of the backup so that the operator recreates them.
 7. **Keep the manual steps in the README for older Kasten versions**, marked *"only on Kasten
    before 9.0.10"*. An older Kasten ignores the action, so adding it does not break the blueprint

@@ -330,8 +330,11 @@ and the [phase lifecycle](https://docs.kasten.io/latest/kanister/reference/phase
   restore, the restored StatefulSet had no owner, and the next backups were `Complete` without
   running `backupPrehook` or `backupPosthook` (no lock). The executor log showed the StatefulSet,
   not the CR, as the backup subject. Putting the `ownerReference` back on the StatefulSet made the
-  hooks run again. After a restore, run a backup and check that its hooks ran. See
-  [psmdb-percona-operator-example](psmdb-percona-operator-example/).
+  hooks run again. The same happened with mariadb-operator `25.10.4`. After a restore, run a
+  backup and check that its hooks ran. See
+  [psmdb-percona-operator-example](psmdb-percona-operator-example/) and
+  [mariadb-community-operator-standalone-example](mariadb-community-operator-standalone-example/),
+  whose `restorePosthook` puts the owner back.
 - It uses the `timeout.blueprintResourceHooks` timeout (20 minutes by default).
 
 > **Any action name other than the recognized ones above is silently ignored by Kasten.**
