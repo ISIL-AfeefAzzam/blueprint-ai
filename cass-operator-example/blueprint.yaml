@@ -28,9 +28,11 @@
 #    StatefulSet blueprint never runs — the backup still reports Complete. So all the logic lives
 #    here, and runs once per datacenter.
 #
-#    Kasten finds this blueprint by starting from a WORKLOAD (a StatefulSet) and walking up to
-#    its owner. So the policy must KEEP the StatefulSets: without them no hook runs at all and
-#    nothing is flushed. The restore, on the other hand, must EXCLUDE them — see README.md.
+#    On Kasten 9.0.6, Kasten found this blueprint only by starting from a WORKLOAD (a
+#    StatefulSet) in the backup: a policy without the StatefulSets ran no hook and flushed
+#    nothing. On Kasten 9.0.11 (tested) backupPrehook runs on the CR even when the policy
+#    excludes the StatefulSets, so policy.yaml excludes them: a restored StatefulSet makes the
+#    restore wait forever. See README.md, behaviours 2 and 3.
 #
 # Because the CR carries no pod names, the flush and the repair run as a KubeTask in kasten-io
 # (Kasten's service account can list and exec into pods in any namespace), using the shared
@@ -67,7 +69,7 @@ actions:
         name: flushAndSync
         args:
           namespace: kasten-io
-          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.6
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
           command:
             - bash
             - -c
@@ -130,6 +132,65 @@ actions:
               fi
               echo "datacenter ${DC}: ${#PODS[@]} node(s) flushed and synced; safe to snapshot"
 
+  restorePrehook:
+    # Kasten 9.0.10+. Called only for an in-place restore, when the bound CassandraDatacenter
+    # exists in the target namespace. Deletes it and waits until its StatefulSets, pods and PVCs
+    # are gone (deleting by label those the CR no longer owns), so Kasten restores the volumes
+    # into a namespace where no Cassandra node runs. Idempotent: a retry finds nothing to delete
+    # and ends at once.
+    phases:
+      - func: KubeTask
+        name: deleteDatacenterAndWait
+        args:
+          namespace: kasten-io
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
+          command:
+            - bash
+            - -c
+            - |
+              set -euo pipefail
+              NS="{{ .Object.metadata.namespace }}"
+              DC="{{ .Object.metadata.name }}"
+              SEL="cassandra.datastax.com/datacenter=${DC}"
+              TIMEOUT=600   # seconds; well under the 20 min hook timeout
+
+              echo "Deleting CassandraDatacenter ${NS}/${DC} before the restore"
+              kubectl delete cassandradatacenters.cassandra.datastax.com "${DC}" -n "${NS}" \
+                --ignore-not-found --wait=false
+
+              # Normally the operator deletes the PVCs (finalizer on the CR) and Kubernetes
+              # garbage-collects the StatefulSets and their pods (owner reference to the CR).
+              # But a StatefulSet that Kasten restored has NO owner reference, and the operator
+              # does not add one: deleting the CR leaves it, its pods and its PVCs behind. So once
+              # the CR is gone, delete what is left of this datacenter by label ourselves.
+              START=$(date +%s)
+              while true; do
+                CR=$(kubectl get cassandradatacenters.cassandra.datastax.com "${DC}" -n "${NS}" \
+                  --ignore-not-found -o name)
+                if [ -z "${CR}" ]; then
+                  ORPHANS=$(kubectl get statefulsets,pvc -n "${NS}" -l "${SEL}" -o name)
+                  if [ -n "${ORPHANS}" ]; then
+                    echo "CR gone; deleting what is left of ${DC}:" ${ORPHANS}
+                    kubectl delete statefulsets,pvc -n "${NS}" -l "${SEL}" \
+                      --ignore-not-found --wait=false
+                  fi
+                fi
+                LEFT=$(
+                  if [ -n "${CR}" ]; then echo "${CR}"; fi
+                  kubectl get statefulsets,pods,pvc -n "${NS}" -l "${SEL}" -o name
+                )
+                if [ -z "${LEFT}" ]; then
+                  echo "datacenter ${DC}: CR, StatefulSets, pods and PVCs are gone after $(( $(date +%s) - START ))s"
+                  exit 0
+                fi
+                if [ $(( $(date +%s) - START )) -ge "${TIMEOUT}" ]; then
+                  echo "ERROR: timeout after ${TIMEOUT}s; still present:" ${LEFT} >&2
+                  exit 1
+                fi
+                echo "Waiting: remaining" ${LEFT}
+                sleep 5
+              done
+
   restorePosthook:
     phases:
       # After a restore the operator starts the nodes one at a time. Wait until it reports the
@@ -172,7 +233,7 @@ actions:
         name: repair
         args:
           namespace: kasten-io
-          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.6
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
           command:
             - bash
             - -c

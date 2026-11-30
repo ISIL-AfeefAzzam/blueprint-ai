@@ -1,6 +1,11 @@
-# A 3-node Cassandra datacenter managed by cass-operator: one node per rack, one rack per
-# availability zone. cass-operator creates ONE StatefulSet PER RACK
-# (<clusterName>-<dcName>-<rack>-sts), so this produces three StatefulSets of one pod each.
+# A 3-node Cassandra datacenter managed by cass-operator: one node per rack. cass-operator
+# creates ONE StatefulSet PER RACK (<clusterName>-<dcName>-<rack>-sts), so this produces three
+# StatefulSets of one pod each.
+#
+# In production, put each rack in its own availability zone with nodeAffinityLabels, for example
+#   - name: r1
+#     nodeAffinityLabels: {topology.kubernetes.io/zone: us-east-1a}
+# The test cluster had nodes in only two zones, so the racks carry no zone here.
 apiVersion: cassandra.datastax.com/v1beta1
 kind: CassandraDatacenter
 metadata:
@@ -9,19 +14,16 @@ metadata:
 spec:
   clusterName: demo
   serverType: cassandra
-  serviceAccount: cassandra      # OpenShift: bound to the nonroot-v2 SCC in openshift-scc.yaml
+  serviceAccount: cassandra      # created by openshift-scc.yaml (OpenShift) or by hand (see README)
   serverVersion: "5.0.5"
   size: 3
   racks:
     - name: r1
-      nodeAffinityLabels: {topology.kubernetes.io/zone: francecentral-1}
     - name: r2
-      nodeAffinityLabels: {topology.kubernetes.io/zone: francecentral-2}
     - name: r3
-      nodeAffinityLabels: {topology.kubernetes.io/zone: francecentral-3}
   storageConfig:
     cassandraDataVolumeClaimSpec:
-      storageClassName: managed-csi
+      storageClassName: ebs-sc        # replace with a CSI class that supports snapshots
       accessModes: [ReadWriteOnce]
       resources:
         requests:
