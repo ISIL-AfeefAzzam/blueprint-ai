@@ -1,0 +1,40 @@
+# The seed Job of the reference deployment, namespace changed to milvus-test.
+# Creates the collection backup_test with 3 vectors; does nothing if it already exists.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: milvus-seed
+  namespace: milvus-test
+spec:
+  ttlSecondsAfterFinished: 86400
+  backoffLimit: 10
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: seed
+          image: curlimages/curl:8.6.0
+          command:
+            - /bin/sh
+            - -c
+            - |
+              BASE="http://milvus.milvus-test.svc:19530"
+              HDR='Content-Type: application/json'
+
+              echo "Waiting for Milvus..."
+              until curl -s -f --max-time 5 http://milvus.milvus-test.svc:9091/healthz >/dev/null; do sleep 10; done
+
+              HAS=$(curl -s --max-time 20 -X POST -H "$HDR" "$BASE/v2/vectordb/collections/has" -d '{"collectionName":"backup_test"}')
+              echo "has: $HAS"
+              if echo "$HAS" | grep -q '"has":true'; then
+                echo "collection already exists, nothing to do"
+                exit 0
+              fi
+
+              curl -s --max-time 60 -X POST -H "$HDR" "$BASE/v2/vectordb/collections/create" \
+                -d '{"collectionName":"backup_test","dimension":4}' || exit 1
+              echo
+              RES=$(curl -s --max-time 60 -X POST -H "$HDR" "$BASE/v2/vectordb/entities/insert" \
+                -d '{"collectionName":"backup_test","data":[{"id":1,"vector":[0.1,0.2,0.3,0.4]},{"id":2,"vector":[0.2,0.3,0.4,0.5]},{"id":3,"vector":[0.9,0.8,0.7,0.6]}]}')
+              echo "insert: $RES"
+              echo "$RES" | grep -q '"code":0' || exit 1

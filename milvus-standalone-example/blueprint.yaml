@@ -1,0 +1,100 @@
+apiVersion: cr.kanister.io/v1alpha1
+kind: Blueprint
+metadata:
+  name: milvus-standalone
+  namespace: kasten-io
+# Pattern 2 (quiesce) for Milvus 2.4 standalone with embedded etcd, local storage
+# and rocksmq: all Milvus state is on the one PVC mounted at /var/lib/milvus.
+#
+# Milvus writes its segment files (binlogs) and its rocksmq log without fsync, and
+# records each new segment in etcd, which does fsync. A CSI snapshot of the running
+# volume can therefore hold a segment that etcd knows about with 0-byte files: the
+# collection then never loads, or loads with rows missing. Running sync first is not
+# enough (tested): segments written between the sync and the snapshot have the same
+# problem. So the blueprint stops Milvus:
+#
+#   backupPrehook   start a watchdog Job, scale the StatefulSet to 0, wait until the
+#                   pod is gone (Kasten snapshots the PVC of a stopped Milvus)
+#   backupPosthook  scale it back to the saved replica count, delete the watchdog
+#   restorePosthook same as backupPosthook, then wait until every collection of the
+#                   database "default" is loaded again
+#
+# The replica count is saved in the annotation blueprint-ai/milvus-replicas.
+# The scripts are in the ConfigMap milvus-standalone-scripts (built from scripts/).
+actions:
+  backupPrehook:
+    phases:
+      - func: KubeTask
+        name: stopMilvus
+        args:
+          namespace: kasten-io
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
+          podOverride:
+            volumes:
+              - name: scripts
+                configMap: {name: milvus-standalone-scripts, defaultMode: 0755}
+            containers:
+              - name: container
+                volumeMounts:
+                  - {name: scripts, mountPath: /scripts}
+          command:
+            - bash
+            - -c
+            - /scripts/stop.sh "{{ .StatefulSet.Namespace }}" "{{ .StatefulSet.Name }}"
+
+  backupPosthook:
+    phases:
+      - func: KubeTask
+        name: startMilvus
+        args:
+          namespace: kasten-io
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
+          podOverride:
+            volumes:
+              - name: scripts
+                configMap: {name: milvus-standalone-scripts, defaultMode: 0755}
+            containers:
+              - name: container
+                volumeMounts:
+                  - {name: scripts, mountPath: /scripts}
+          command:
+            - bash
+            - -c
+            - /scripts/start.sh "{{ .StatefulSet.Namespace }}" "{{ .StatefulSet.Name }}"
+
+  restorePosthook:
+    phases:
+      - func: KubeTask
+        name: startMilvus
+        args:
+          namespace: kasten-io
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
+          podOverride:
+            volumes:
+              - name: scripts
+                configMap: {name: milvus-standalone-scripts, defaultMode: 0755}
+            containers:
+              - name: container
+                volumeMounts:
+                  - {name: scripts, mountPath: /scripts}
+          command:
+            - bash
+            - -c
+            - /scripts/start.sh "{{ .StatefulSet.Namespace }}" "{{ .StatefulSet.Name }}"
+      - func: KubeTask
+        name: checkMilvusRestored
+        args:
+          namespace: kasten-io
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
+          podOverride:
+            volumes:
+              - name: scripts
+                configMap: {name: milvus-standalone-scripts, defaultMode: 0755}
+            containers:
+              - name: container
+                volumeMounts:
+                  - {name: scripts, mountPath: /scripts}
+          command:
+            - bash
+            - -c
+            - /scripts/check-restore.sh "{{ .StatefulSet.Namespace }}" "{{ .StatefulSet.Name }}"

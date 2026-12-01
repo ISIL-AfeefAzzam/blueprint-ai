@@ -1,0 +1,123 @@
+# Test deployment of Milvus standalone, as the blueprint was developed against.
+# Embedded etcd, local storage and rocksmq: all Milvus state is on the one PVC
+# mounted at /var/lib/milvus. No MinIO, no external etcd, no Pulsar/Kafka.
+# Only two changes from the reference deployment: the namespace (milvus-test)
+# and the storage class (see the README note). The Ingress is left out.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: milvus-test
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: milvus-embed-etcd
+  namespace: milvus-test
+data:
+  embedEtcd.yaml: |
+    listen-client-urls: http://0.0.0.0:2379
+    advertise-client-urls: http://0.0.0.0:2379
+    quota-backend-bytes: 4294967296
+    auto-compaction-mode: revision
+    auto-compaction-retention: '1000'
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: milvus
+  namespace: milvus-test
+spec:
+  selector:
+    app: milvus
+  ports:
+    - name: milvus
+      port: 19530
+      targetPort: 19530
+    - name: metrics
+      port: 9091
+      targetPort: 9091
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: milvus
+  namespace: milvus-test
+spec:
+  serviceName: milvus
+  replicas: 1
+  selector:
+    matchLabels:
+      app: milvus
+  template:
+    metadata:
+      labels:
+        app: milvus
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: milvus
+          image: milvusdb/milvus:v2.4.15
+          command: ["milvus", "run", "standalone"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop: [ALL]
+          env:
+            - name: ETCD_USE_EMBED
+              value: "true"
+            - name: ETCD_DATA_DIR
+              value: /var/lib/milvus/etcd
+            - name: ETCD_CONFIG_PATH
+              value: /milvus/configs/embedEtcd.yaml
+            - name: COMMON_STORAGETYPE
+              value: local
+            - name: MQ_TYPE
+              value: rocksmq
+          ports:
+            - name: milvus
+              containerPort: 19530
+            - name: metrics
+              containerPort: 9091
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            periodSeconds: 10
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: metrics
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 250m
+              memory: 1Gi
+            limits:
+              cpu: 2000m
+              memory: 4Gi
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/milvus
+            - name: embed-etcd
+              mountPath: /milvus/configs/embedEtcd.yaml
+              subPath: embedEtcd.yaml
+      volumes:
+        - name: embed-etcd
+          configMap:
+            name: milvus-embed-etcd
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: managed-csi-premium
+        resources:
+          requests:
+            storage: 10Gi

@@ -1,0 +1,28 @@
+# On-demand Kasten policy for the Milvus test namespace: snapshot, then export the
+# restore point to object storage. backupParameters.profile must be a Location profile.
+apiVersion: config.kio.kasten.io/v1alpha1
+kind: Policy
+metadata:
+  name: milvus-test-backup
+  namespace: kasten-io
+spec:
+  comment: Milvus standalone sync-before-snapshot blueprint (pattern 2) - on-demand backup and export
+  frequency: '@onDemand'
+  selector:
+    matchExpressions:
+      - key: k10.kasten.io/appNamespace
+        operator: In
+        values: [milvus-test]
+  actions:
+    - action: backup
+      backupParameters:
+        profile:
+          name: azure-backups        # replace with your Location profile
+          namespace: kasten-io
+    - action: export
+      exportParameters:
+        profile:
+          name: azure-backups        # replace with your Location profile
+          namespace: kasten-io
+        exportData:
+          enabled: true

@@ -1,0 +1,29 @@
+# Binds the milvus-standalone blueprint to every StatefulSet labelled
+# blueprint-ai/milvus-standalone=true, in any namespace. The label is an explicit
+# opt-in: the blueprint assumes a single-pod Milvus standalone whose container is
+# named "milvus" and whose whole state is on its PVC. DoesNotExist lets one
+# StatefulSet use another blueprint through the kanister.kasten.io/blueprint annotation.
+apiVersion: config.kio.kasten.io/v1alpha1
+kind: BlueprintBinding
+metadata:
+  name: milvus-standalone-binding
+  namespace: kasten-io
+spec:
+  blueprintRef:
+    name: milvus-standalone
+    namespace: kasten-io
+  resources:
+    matchAll:
+      - type:
+          operator: In
+          values:
+            - group: apps
+              resource: statefulsets
+      - labels:
+          key: blueprint-ai/milvus-standalone
+          operator: In
+          values:
+            - "true"
+      - annotations:
+          key: kanister.kasten.io/blueprint
+          operator: DoesNotExist

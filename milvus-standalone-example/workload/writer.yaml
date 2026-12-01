@@ -1,0 +1,51 @@
+# Step 3 / Step 5 load generator. Inserts batches of 50 vectors with consecutive ids
+# (1, 2, 3, ...) into the collection "stress", and prints "ACK <id>" for the highest id
+# Milvus acknowledged. A restored copy is consistent if it starts, holds ids 1..N with
+# no gap, and N is at least the last ACK printed before the snapshot.
+# Restarts from the highest id already in the collection, so it can be deleted and
+# re-applied.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: milvus-writer
+  namespace: milvus-test
+  labels:
+    app: milvus-writer
+spec:
+  restartPolicy: Always
+  containers:
+    - name: writer
+      image: curlimages/curl:8.6.0
+      command:
+        - /bin/sh
+        - -c
+        - |
+          BASE="http://milvus.milvus-test.svc:19530"
+          HDR='Content-Type: application/json'
+          until curl -s -f --max-time 5 http://milvus.milvus-test.svc:9091/healthz >/dev/null; do sleep 5; done
+          if ! curl -s -X POST -H "$HDR" "$BASE/v2/vectordb/collections/has" -d '{"collectionName":"stress"}' | grep -q '"has":true'; then
+            curl -s -X POST -H "$HDR" "$BASE/v2/vectordb/collections/create" -d '{"collectionName":"stress","dimension":4}'; echo
+          fi
+          N=$(curl -s -X POST -H "$HDR" "$BASE/v2/vectordb/entities/query" \
+               -d '{"collectionName":"stress","filter":"","outputFields":["count(*)"]}' | sed -n 's/.*"count(\*)":\([0-9]*\).*/\1/p')
+          N=${N:-0}
+          echo "starting after id $N"
+          while true; do
+            DATA=""
+            i=1
+            while [ $i -le 50 ]; do
+              ID=$((N+i))
+              # pseudo-random vector derived from the id
+              a=$(( (ID*7919) % 1000 )); b=$(( (ID*104729) % 1000 )); c=$(( (ID*1299709) % 1000 )); d=$(( (ID*15485863) % 1000 ))
+              DATA="$DATA{\"id\":$ID,\"vector\":[0.$a,0.$b,0.$c,0.$d]},"
+              i=$((i+1))
+            done
+            RES=$(curl -s --max-time 30 -X POST -H "$HDR" "$BASE/v2/vectordb/entities/insert" \
+                  -d "{\"collectionName\":\"stress\",\"data\":[${DATA%,}]}")
+            if echo "$RES" | grep -q '"code":0'; then
+              N=$((N+50)); echo "ACK $N"
+            else
+              echo "ERR $RES"; sleep 2
+            fi
+            sleep 0.2
+          done
