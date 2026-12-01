@@ -546,7 +546,7 @@ The hook attaches at `spec.actions[].backupParameters.hooks.preHook` = `{bluepri
 |---|---|---|
 | `backupPrehook` | Before Kasten's PVC discovery/snapshot | Runs `orchestrate.sh` from the `cp4d-backup-scripts` ConfigMap, after copying that ConfigMap into the backup namespace for the export pods: authenticates cpdctl (cross-ns secret), enumerates **all** CP4D analytics projects, **enrols itself as editor on any project it is not already a member of** (aborting before any data moves if that fails), ensures one permanent GUID-keyed PVC per project, launches one export pod per project (bounded concurrency, one retry; each pod stores the export zip atomically in `/backup/current/export.zip` and flushes the filesystem; a failed pod is detected at once, not after `EXPORT_TIMEOUT`), prunes PVCs of deleted projects, deletes export pods so nothing sensitive is captured. Exits non-zero (fails the whole backup) if any project fails to enrol or export. |
 
-| `restoreProjects` | Selected by the user as the hook to run **after a successful restore** (Kasten UI restore form; API: `RestoreAction` `spec.hooks.onSuccess`). Runs in the restore's **target** namespace | Runs `restore-projects.sh` from the ConfigMap. **Refuses to run** in a namespace that this blueprint backs up: a policy whose `preHook` uses this blueprint selects it, or it contains the `cp4d-backup-keeper` ServiceAccount. Finds the restored project PVCs (label `app.kubernetes.io/managed-by=cp4d-projects-backup`), copies the scripts and a temporary credential Secret into the namespace, and starts one restore pod per PVC (4 at a time, restricted security context). Each pod recreates its project under its own name, or as `<name>-restored-<date>` when that name is taken, then imports the zip. On success the PVC is annotated `cp4d.io/restored-as`, so a second run of the hook skips it. The temporary Secret is always deleted. Exits non-zero (fails the restore) if the namespace is refused, holds no project PVC, or any project fails. |
+| `restoreProjects` | Selected by the user as the hook to run **after a successful restore** (Kasten UI restore form; API: `RestoreAction` `spec.hooks.onSuccess`). Runs in the restore's **target** namespace | Runs `restore-projects.sh` from the ConfigMap. **Refuses to run** in a namespace that this blueprint backs up: a policy whose `preHook` uses this blueprint selects it, or it contains the `cp4d-backup-keeper` ServiceAccount. Finds the restored project PVCs (label `app.kubernetes.io/managed-by=cp4d-projects-backup`), copies the scripts and a temporary credential Secret into the namespace, and starts one restore pod per PVC (4 at a time). In each pod, a root init container copies the bundle from the PVC into an `emptyDir`, and the import runs as uid 1000 with no capability. Each pod recreates its project under its own name, or as `<name>-restored-<date>` when that name is taken, then imports the zip. On success the PVC is annotated `cp4d.io/restored-as`, so a second run of the hook skips it. The temporary Secret is always deleted. Exits non-zero (fails the restore) if the namespace is refused, holds no project PVC, or any project fails. |
 
 ---
 
@@ -622,8 +622,8 @@ EOF
 ```
 
 `onSuccess` runs only when the volume restore succeeded. `{{ .Namespace.Name }}` in the hook is the
-restore's **target** namespace (checked in the Kasten source: `restoreHookNamespace` returns
-`TargetNamespace`).
+restore's **target** namespace (observed on Kasten 9.0.11: with `targetNamespace:
+cp4d-projects-restore`, the hook found and imported the PVCs restored there).
 
 ### Guard: the backup namespace
 
@@ -679,6 +679,11 @@ kubectl get pvc -n cp4d-projects-restore \
 Kasten can run the hook again after a transient error. A second run skips every PVC that already
 has this annotation, and reuses a restore pod of the previous run that is still running, so a
 project is never imported twice.
+
+**`open /backup/current/export.zip: permission denied`.** Seen with versions of `restore-projects.sh` from before 2026-12-01, whose restore pod read the PVC directly as a non-root user. `cpdctl` writes the bundle with mode `0600`, and the export pod runs as root, so `export.zip` is `-rw------- root root`. A non-root reader can open it only if the kubelet applies the pod `fsGroup` to the volume: it then changes the group of every file and adds group read. Whether it does depends on the CSI driver (`spec.fsGroupPolicy` of its `CSIDriver` object: `File` always, `ReadWriteOnceWithFSType` only for an RWO volume whose PV has an `fsType`, `None` never; see the [CSI documentation](https://kubernetes-csi.github.io/docs/support-fsgroup.html)). Azure Disk (`disk.csi.azure.com`) has `File`, so the old script worked there. Check your driver with `kubectl get csidriver -o custom-columns=NAME:.metadata.name,FSGROUP:.spec.fsGroupPolicy`. The current script copies the bundle as root into an `emptyDir` first, so the storage no longer matters. Update the ConfigMap ([1b](#1b-load-the-scripts-configmap)), delete the `restore-*` pods left in the restore namespace, and restore again. The failed run deleted the project it had created and did not annotate the PVC, so nothing else needs cleaning.
+
+
+The restore pod has a root init container, so OpenShift admits it with an SCC that allows root and that Kasten's ServiceAccount may use (on Kasten 9.0.11 installed with Helm: `k10-scc`); no SCC needs to be created. The hook log then shows `Warning: would violate PodSecurity "restricted:latest"`: OpenShift labels the namespace `warn=restricted`, and this is a warning only. A restore namespace labelled `pod-security.kubernetes.io/enforce=restricted` (or `baseline`) rejects the pod: remove the label, or set it to `privileged`, on that namespace.
 
 ---
 

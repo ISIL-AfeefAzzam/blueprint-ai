@@ -141,22 +141,50 @@ metadata:
   annotations: { cp4d.io/pvc: "${pvc}" }
 spec:
   restartPolicy: Never
-  # Restricted pod: the pod only reads the bundle and calls the CP4D API. Without this, the
-  # pod can get a privileged SCC, because Kasten's ServiceAccount, which creates it, has
-  # access to all of them. On OpenShift the restricted SCC then assigns a random non-root uid.
+  # Two containers, because the bundle can be readable by root only:
+  #   - The export pod writes the bundle as root. The file can be readable by root
+  #     only (seen: a root pod could open it, the restore pod could not). A non-root
+  #     reader can then open it only if the kubelet applies fsGroup to the volume, which
+  #     depends on the CSI driver (fsGroupPolicy). Without it: "open
+  #     /backup/current/export.zip: permission denied".
+  #     Do not set readOnly on the persistentVolumeClaim source: on OpenShift the volume is then
+  #     not relabelled for SELinux, and the files written in the backup namespace stay
+  #     unreadable in the restore namespace, even for root.
+  #   - copy-bundle (root) copies the bundle from the PVC into an emptyDir and makes it
+  #     readable. It runs no other command and has no credential.
+  #   - restore (uid 1000, no capability) holds the CP4D API key and does the import. It
+  #     reads the copy at the same path, /backup/current, so restore-project.sh is unchanged.
+  # Because of the root init container, OpenShift does not admit the pod with restricted-v2
+  # but with an SCC that allows root and that Kasten's ServiceAccount, which creates the pod,
+  # may use (seen on Kasten 9.0.11 installed with Helm: k10-scc). Such an SCC assigns no uid,
+  # and the image has no USER, so the restore container sets one: without it, runAsNonRoot
+  # refuses to start the container ("container has runAsNonRoot and image will run as root").
+  # A namespace labelled pod-security.kubernetes.io/enforce=restricted (or baseline)
+  # rejects this pod because of the root init container.
   securityContext:
-    runAsNonRoot: true
     seccompProfile: { type: RuntimeDefault }
+  initContainers:
+    - name: copy-bundle
+      image: ${IMAGE}
+      imagePullPolicy: Always
+      securityContext: { runAsUser: 0, allowPrivilegeEscalation: false }
+      command: ["bash", "-c", "set -euo pipefail; cp -r /pvc/current /backup/ && chmod -R a+rX /backup && ls -ln /backup/current"]
+      volumeMounts:
+        - { name: pvc,    mountPath: /pvc, readOnly: true }
+        - { name: backup, mountPath: /backup }
   containers:
     - name: restore
       image: ${IMAGE}
       imagePullPolicy: Always
       securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
         allowPrivilegeEscalation: false
         capabilities: { drop: [ALL] }
       command: ["/scripts/restore-project.sh"]
       env:
-        - { name: HOME,           value: /tmp }   # random uid: HOME=/ is not writable, cpdctl panics on mkdir /.bluemix
+        - { name: HOME,           value: /tmp }   # uid 1000 has no home: HOME=/ is not writable, cpdctl panics on mkdir /.bluemix
         - { name: RESTORE_STAMP,  value: "${STAMP}" }
         - { name: ENCRYPTION_KEY, value: "${ENCRYPTION_KEY}" }
         - { name: CPD_URL,      valueFrom: { secretKeyRef: { name: ${TMP_SECRET}, key: url } } }
@@ -166,8 +194,10 @@ spec:
         - { name: backup,  mountPath: /backup, readOnly: true }
         - { name: scripts, mountPath: /scripts }
   volumes:
-    - name: backup
+    - name: pvc
       persistentVolumeClaim: { claimName: ${pvc} }
+    - name: backup
+      emptyDir: {}
     - name: scripts
       configMap: { name: ${SCRIPTS_CM}, defaultMode: 0755 }
 EOF
