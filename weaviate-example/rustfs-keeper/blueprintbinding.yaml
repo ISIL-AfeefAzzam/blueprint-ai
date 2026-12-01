@@ -1,0 +1,28 @@
+# Binds the weaviate-rustfs-keeper blueprint to every Deployment labelled
+# blueprint-ai/weaviate-keeper=true, in any namespace: the RustFS keeper that holds the
+# Weaviate backups. DoesNotExist lets one Deployment use another blueprint through the
+# kanister.kasten.io/blueprint annotation.
+apiVersion: config.kio.kasten.io/v1alpha1
+kind: BlueprintBinding
+metadata:
+  name: weaviate-rustfs-keeper-binding
+  namespace: kasten-io
+spec:
+  blueprintRef:
+    name: weaviate-rustfs-keeper
+    namespace: kasten-io
+  resources:
+    matchAll:
+      - type:
+          operator: In
+          values:
+            - group: apps
+              resource: deployments
+      - labels:
+          key: blueprint-ai/weaviate-keeper
+          operator: In
+          values:
+            - "true"
+      - annotations:
+          key: kanister.kasten.io/blueprint
+          operator: DoesNotExist

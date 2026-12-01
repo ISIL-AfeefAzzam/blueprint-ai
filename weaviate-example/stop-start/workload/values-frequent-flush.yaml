@@ -1,0 +1,8 @@
+# Step 3 only: make Weaviate rewrite its files often, so that a snapshot taken while it
+# runs is likely to fall in the middle of a flush, a compaction or a commit-log rotation.
+#   helm upgrade weaviate weaviate/weaviate --version 17.9.0 -n weaviate-test \
+#     -f values.yaml -f values-frequent-flush.yaml
+env:
+  PERSISTENCE_MEMTABLES_FLUSH_DIRTY_AFTER_SECONDS: 1
+  PERSISTENCE_MEMTABLES_MAX_SIZE_MB: 1
+  PERSISTENCE_HNSW_MAX_LOG_SIZE: 1MiB

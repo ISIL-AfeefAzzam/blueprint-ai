@@ -1,0 +1,66 @@
+apiVersion: cr.kanister.io/v1alpha1
+kind: Blueprint
+metadata:
+  name: weaviate-rustfs-keeper
+  namespace: kasten-io
+# Pattern 5 for Weaviate: the native backup API (module backup-s3) writes to a RustFS
+# keeper Deployment in the same namespace; Kasten snapshots the keeper PVC only. No
+# downtime: Weaviate keeps serving reads and writes during its backup.
+#
+# Bound to the keeper Deployment (label blueprint-ai/weaviate-keeper=true). The keeper
+# names the Weaviate StatefulSet in the annotation blueprint-ai/weaviate-statefulset.
+#
+#   backupPrehook   full or incremental Weaviate backup, wait for SUCCESS, prune the
+#                   previous chain when a new full backup starts one, sync the keeper
+#   restorePosthook drop the collections the backup holds, restore it, wait for SUCCESS
+#
+# No delete action: each restore point holds its own snapshot of the keeper volume,
+# and Kasten deletes that snapshot when the restore point expires.
+# The scripts are in the ConfigMap weaviate-rustfs-keeper-scripts (built from scripts/).
+actions:
+  backupPrehook:
+    outputArtifacts:
+      weaviateBackup:
+        keyValue:
+          backupId: '{{ .Phases.backupWeaviate.Output.backupId }}'
+          statefulSet: '{{ .Phases.backupWeaviate.Output.statefulSet }}'
+    phases:
+      - func: KubeTask
+        name: backupWeaviate
+        args:
+          namespace: kasten-io
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
+          podOverride:
+            volumes:
+              - name: scripts
+                configMap: {name: weaviate-rustfs-keeper-scripts, defaultMode: 0755}
+            containers:
+              - name: container
+                volumeMounts:
+                  - {name: scripts, mountPath: /scripts}
+          command:
+            - bash
+            - -c
+            - /scripts/backup.sh "{{ .Deployment.Namespace }}" "{{ .Deployment.Name }}"
+
+  restorePosthook:
+    inputArtifactNames:
+      - weaviateBackup
+    phases:
+      - func: KubeTask
+        name: restoreWeaviate
+        args:
+          namespace: kasten-io
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
+          podOverride:
+            volumes:
+              - name: scripts
+                configMap: {name: weaviate-rustfs-keeper-scripts, defaultMode: 0755}
+            containers:
+              - name: container
+                volumeMounts:
+                  - {name: scripts, mountPath: /scripts}
+          command:
+            - bash
+            - -c
+            - /scripts/restore.sh "{{ .Deployment.Namespace }}" "{{ .Deployment.Name }}" "{{ .ArtifactsIn.weaviateBackup.KeyValue.backupId }}"

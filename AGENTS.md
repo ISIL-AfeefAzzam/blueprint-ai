@@ -180,6 +180,48 @@ which must be weighed explicitly for every candidate:
 For every dump pattern, the real cost is decided by the export deduplication: measure it
 ([Step 6](#step-6--measure-export-deduplication-efficiency)) before you claim the pattern is cheap.
 
+#### When the quiesce is "stop, snapshot, start"
+
+Some workloads have no command that pauses writes and flushes them to disk. The only way to
+quiesce them is to stop the process: scale it to 0, let Kasten take the snapshot, start it again
+(pattern 2, see [milvus-standalone-example](milvus-standalone-example/) and
+[weaviate-example/stop-start](weaviate-example/stop-start/)). The workload is **down
+at every backup**. Choose this only after these four checks, and write the result of each one in
+the README:
+
+1. **Check that no online quiesce primitive exists.** Look in the vendor documentation, the API
+   reference, the release notes and the open issues for any of these: a flush or checkpoint
+   command, a freeze or "pause writes" command, a read-only or maintenance mode, a way to pause
+   background compaction. If the workload runs on **several nodes**, the primitive must cover the
+   whole cluster at the same moment: a command that only works per node or per collection does not
+   give a consistent snapshot of all the volumes. List what you checked and why each one does not
+   work. A reader must be able to see that the downtime is the price of a missing feature, not of
+   a search that stopped early.
+2. **Weigh the downtime against how the application is used.** The question is not "how many
+   seconds" but "what happens in the business while it is down". For a code review tool such as
+   SonarQube, a few minutes at night means a pipeline waits or retries: acceptable. For a business
+   process engine such as CP4BA, the same minutes can stop a payment workflow or a case that a
+   customer is waiting for, and a scheduled job can fail with no one to restart it: probably not
+   acceptable, even at night. Ask the user what depends on the workload, at what hours, and
+   whether clients retry. Say the answer in the README, beside the measured downtime.
+3. **Multiply the downtime by the backup frequency.** The cost is the downtime of one backup
+   times the number of backups. Two minutes once a day, at night, is two minutes of downtime a
+   day. Two minutes every hour is 48 minutes a day, most of them during working hours. Ask the
+   user how often they need a restore point (the recovery point objective), not only how long
+   one stop may last. When the answer is "hourly", the stop and start pattern is often the wrong
+   choice even if the stop is short. Two blueprints for the same workload can then make sense:
+   a stop and start blueprint for the daily backup (clean copy, incremental snapshots), and an
+   online pattern (for example a native backup to a keeper, pattern 5) for the hourly backup.
+   Say in the README which frequency each blueprint was designed for. Be careful with the
+   binding: a BlueprintBinding or an annotation does not depend on the policy, so every policy
+   that backs up the workload runs the same bound blueprint. To run a different blueprint per
+   policy, call it from the policy itself, as a pre and post backup hook (an
+   [action hook](kasten-kanister.md#invocation-mode-2--action-hooks), which has only the namespace
+   in its context). Not yet tested in this repository: test it before you document it.
+4. **Measure how the downtime grows with the data** (in Step 3, see
+   [Stop and start: measure the downtime against the data size](#stop-and-start-measure-the-downtime-against-the-data-size)).
+   A downtime that is acceptable today can become unacceptable in a year if it grows with the data.
+
 > ⛔ **MANDATORY STOP — do not proceed to Step 2 until the user has explicitly approved the pattern.**
 >
 > When you reach this point you MUST:
@@ -227,6 +269,73 @@ Execute each operation using `kubectl exec`, `kubectl cp`, or direct API calls. 
 
 Verify that:
 - Deleting the test data after a backup and then restoring it retrieves the expected records.
+
+#### When no quiesce primitive exists: test what a snapshot gives without one
+
+When the workload has no quiesce command, do not assume that the snapshot needs a stop, and do not
+assume that it does not. Test it. Run each variant several times **while a writer is writing**, and
+check every copy:
+
+| Variant | What it does before the CSI snapshot |
+|---|---|
+| None | Nothing: a crash-consistent snapshot |
+| `sync` | `sync` in every pod that writes to the volumes, then the snapshot, with the workload running |
+| Stop | Scale to 0, wait until the pods are deleted, then the snapshot |
+
+The writer must record what the workload **acknowledged** (for example, a sequence of ids it was
+told were written). For each copy: start the workload on volumes cloned from the snapshot, then check
+that it starts, that its log has no error, and that **every acknowledged record is there and
+usable**, with no gap. A copy that starts and answers queries proves nothing by itself: in
+[milvus-standalone-example](milvus-standalone-example/README.md#why-not-just-sync), the `sync`
+variant gave a copy that reported its collection as loaded, with 250 acknowledged rows missing. In
+[weaviate-example](weaviate-example/stop-start/README.md#step-3--manual-validation-no-blueprint),
+the count was right and the objects were there, but the newest ones were missing from the vector
+index: only a vector search for each object found it. Check records the way the application reads
+them, not only by counting.
+
+Make the risky moment frequent. A problem appears only when the workload writes or reorganises
+files in the few seconds between the `sync` and the snapshot. If that happens every few minutes, four
+passing rounds prove nothing. Configure the workload so that it happens every second (small
+segment or memtable sizes, frequent flush or compaction), then test again.
+
+Keep `sync` without a stop only if every round passes **with the risky moment made frequent**. Write
+the rounds and their results in the README, including the variants that failed. They are the
+reason for the choice.
+
+On several nodes, the variants without a stop have a second problem: the snapshots of the
+different volumes are not taken at the same moment. Check that a copy started from all of them
+together is consistent.
+
+The copy must not be able to reach the original: some workloads record pod addresses on the
+volume, and a copy started next to the original can answer with the original's data. Stop the
+original, or isolate the copy with a NetworkPolicy.
+
+#### Stop and start: measure the downtime against the data size
+
+If the pattern is "stop, snapshot, start", measure the downtime (from the scale to 0 until the
+workload answers queries again, not only until the pod is ready) at **three data sizes at least**,
+for example ×1, ×2 and ×4. This is an exception to the tiny dataset rule, like Step 6. Record each
+part separately (stop, snapshot, start), because they do not grow for the same reason. The start
+often grows with the data: the workload replays a log, or loads an index into memory.
+
+The snapshot is part of the downtime too: Kasten runs `backupPosthook` only when the snapshots
+are ready (observed on `9.0.11` with EBS). An incremental snapshot copies the blocks changed
+since the previous one, so its time follows the data **written since the last backup**, not the
+total size. Measure each size twice: once just after loading new data, once with no change. In
+[weaviate-example](weaviate-example/stop-start/README.md#stop-and-start-the-downtime-against-the-data-size),
+the downtime with no change stayed at about 2 minutes from 0.6 to 4.1 GiB, but reached 9 minutes
+after 2 GiB of new data. The first snapshot of a new volume copies every block, so the first backup
+after a restore is longer.
+
+| Shape of the curve | What to do |
+|---|---|
+| Constant, or grows slowly (a large dataset adds a few seconds) | Keep the pattern |
+| **Grows in proportion to the data** (twice the data, twice the downtime) | Extrapolate to the production size the user expects in one or two years. If the downtime is then not acceptable at the backup frequency the user needs (see [points 2 and 3](#when-the-quiesce-is-stop-snapshot-start)), **choose another pattern** |
+| **Grows faster than the data** (twice the data, more than twice the downtime, for example quadratic) | **Choose another pattern** |
+
+Choosing another pattern here means going back to Step 1 and to its mandatory stop: the user must
+approve the new choice. Put the table of measurements in the README, with the extrapolation, so
+that a reader can check it against their own data size.
 
 ### Step 4 — Implement Blueprint and Document Dependencies
 

@@ -799,6 +799,12 @@ restore point only if the hook declares it for [late capture](#late-capture--hoo
 - **Cons**: When restoring database volumes you cannot be granular (for example, restore only one database or specific tables/collections).
 - **BlueprintBinding**: Yes — attach to the workload CR.
 - **Filter PVC**: No — you must take all application volumes.
+- **Stop and start**: when no quiesce command exists, the quiesce can be a stop of the workload
+  (example: [milvus-standalone-example](./milvus-standalone-example/)). The workload is then down
+  at every backup. Before you choose it, follow the checks in
+  [AGENTS.md](AGENTS.md#when-the-quiesce-is-stop-snapshot-start): no online primitive exists, the
+  downtime is acceptable for how the application is used, and it does not grow too fast with the
+  data.
 
 ### 3. Database Snapshot on Permanent Workload PVC (PVC Mounted by Workload)
 

@@ -1,0 +1,18 @@
+# A pod that runs wv.py (seed, checks, bulk load) inside the cluster.
+#   kubectl create configmap wv-tool -n <namespace> --from-file=wv.py
+#   kubectl apply -n <namespace> -f tools.yaml
+#   kubectl exec -n <namespace> wv-tools -- python3 /tool/wv.py http://weaviate seed
+apiVersion: v1
+kind: Pod
+metadata:
+  name: wv-tools
+  labels: {app: wv-tools}
+spec:
+  containers:
+    - name: tools
+      image: python:3.12-slim
+      command: [sleep, infinity]
+      volumeMounts: [{name: tool, mountPath: /tool}]
+  volumes:
+    - name: tool
+      configMap: {name: wv-tool}
