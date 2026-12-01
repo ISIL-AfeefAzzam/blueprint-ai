@@ -31,7 +31,7 @@ DB2 is deployed by the DB2u operator as a `Db2uCluster` CR. Each cluster creates
 
 Those storage class can change depending of your installation.
 
-The blueprint uses [**Pattern 3 — database snapshot on a permanent workload PVC**](../kasten-kanister.md#3-database-snapshot-on-a-permanent-workload-pvc-pvc-mounted-by-workload). The `backupPrehook`
+The blueprint uses [**Pattern 3 — database snapshot on a permanent workload PVC**](../../../kasten-kanister.md#3-database-snapshot-on-permanent-workload-pvc-pvc-mounted-by-workload). The `backupPrehook`
 runs `db2 backup db BLUDB online … include logs` inside the DB2u engine pod, writing the backup
 image to the backup PVC at `/mnt/backup/backup/`. The Blueprint copy also the master label/encryption key of the database.
  Kasten then snapshots all PVCs (including the backup PVC). 
@@ -123,13 +123,26 @@ Kasten will be online backups with `INCLUDE LOGS`.
 ## Test data
 
 The DB2 database (BLUDB) and all Maximo application data are pre-provisioned by MAS. No
-installation is required. To validate backup/restore, alter a description field in the database:
+installation is required. To validate backup/restore, alter a description field in the database.
+
+Use a non-critical field such as `DESCRIPTION` in `MAXIMO.MAXOBJECT` to mark the restore:
 
 ```bash
+# Record the original value before changing it
 kubectl exec -n db2u c-mas-instance1-workspace1-manage-db2u-0 -c db2u -- \
   su - db2inst1 -c "
     db2 connect to BLUDB
-    db2 \"UPDATE MAXIMO.MAXVARS SET VARVALUE='KASTEN_TEST_MARKER' WHERE VARNAME='MAXUPG'\"
+    db2 \"SELECT DESCRIPTION FROM MAXIMO.MAXOBJECT WHERE OBJECTNAME='MXPERSON' FETCH FIRST 1 ROWS ONLY\"
+    db2 disconnect all
+  "
+```
+
+```bash
+# Write the test marker
+kubectl exec -n db2u c-mas-instance1-workspace1-manage-db2u-0 -c db2u -- \
+  su - db2inst1 -c "
+    db2 connect to BLUDB
+    db2 \"UPDATE MAXIMO.MAXOBJECT SET DESCRIPTION='KASTEN_TEST_MARKER' WHERE OBJECTNAME='MXPERSON'\"
     db2 disconnect all
   "
 ```
@@ -139,7 +152,7 @@ Verify the change:
 kubectl exec -n db2u c-mas-instance1-workspace1-manage-db2u-0 -c db2u -- \
   su - db2inst1 -c "
     db2 connect to BLUDB
-    db2 \"SELECT VARVALUE FROM MAXIMO.MAXVARS WHERE VARNAME='MAXUPG'\"
+    db2 \"SELECT DESCRIPTION FROM MAXIMO.MAXOBJECT WHERE OBJECTNAME='MXPERSON'\"
     db2 disconnect all
   "
 ```
@@ -187,20 +200,45 @@ The blueprint take care of backing up the database and the encrytion key in the 
 
 ### On the destination cluster 
 
-Scaled down manages namespaces.
+Manage connects to the database and Core holds the JDBC configuration of Manage (`JdbcCfg`), so scale down both the 
+`mas-<instance>-manage` and the `mas-<instance>-core` namespaces before you touch the database.
+
+The operators of Core and Manage run as deployments in their own namespace. Once a namespace is entirely scaled down, its operator 
+is scaled down too, so no deployment (operator or not) comes back until you scale it back manually at the end of this procedure.
+
+> **If you are doing a cross instance restore**
+> Before you scale down the namespace set `autoGenerateEncryptionKeys: false` in the ManageWorkspace spec so the operator won't
+>   overwrites the encryption key that you will restore.
+>   ```bash
+>   kubectl patch manageworkspace <instanceid>-<workspaceid> \
+>     -n mas-instance1-manage --type merge \
+>     -p '{"spec":{"settings":{"deployment":{"autoGenerateEncryptionKeys":false}}}}'
+>   ```
+
+
 ```bash
 kubectl get db2ucluster -n db2u -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | while read NAME; do
-  MANAGE=$(echo "$NAME" | sed 's/^mas-\([^-]*\).*/\1/')
-  MANAGE_NS=mas-$MANAGE-manage
-  echo "Scaling down Maximo namespace: $MANAGE_NS"
-  kubectl scale deployment --all -n "$MANAGE_NS" --replicas=0
-  echo "Waiting 300s for all pods in $MANAGE_NS to terminate."
-  sleep 5
-  kubectl delete pod --all -n "$MANAGE_NS"
-  kubectl wait pod --all -n "$MANAGE_NS" --for=delete --timeout=300s 2>/dev/null || true
-  echo "Pods in $MANAGE_NS terminated."
+  INSTANCE=$(echo "$NAME" | sed 's/^mas-\([^-]*\).*/\1/')
+  for NS in mas-$INSTANCE-manage mas-$INSTANCE-core; do
+    echo "Saving replicas and scaling down namespace: $NS"
+    [ -f "$NS-replicas.txt" ] || kubectl get deployment,statefulset -n "$NS" -o jsonpath='{range .items[*]}{.kind}/{.metadata.name} {.spec.replicas}{"\n"}{end}' > "$NS-replicas.txt"
+    kubectl scale deployment,statefulset --all -n "$NS" --replicas=0
+    echo "Waiting up to 300s for all pods in $NS to terminate."
+    sleep 5
+    kubectl delete pod --all -n "$NS"
+    kubectl wait pod --all -n "$NS" --for=delete --timeout=300s 2>/dev/null || true
+    echo "Pods in $NS terminated."
+  done
 done
 ```
+
+Statefulsets are scaled down too, not only deployments: some pods of these namespaces are owned by statefulsets and would keep running otherwise.
+
+Keep the `<namespace>-replicas.txt` files, you need them to scale back up. Each line is `<Kind>/<name> <replicas>`. An existing file is not overwritten, so that running this again on a namespace already scaled down does not save zeros.
+
+> **If you are doing a cross instance restore**
+> Restore the secret `<workspaceid>-manage-encryptionsecret` in the manage namespaces with Kasten 
+
 
 and scale down db2u.
 ```bash
@@ -261,24 +299,80 @@ find the timestamp of the backup
 TIMESTAMP=$(su - db2inst1 -c "ls $BACKUP_DIR/BLUDB.*.001 | sort | tail -1 | xargs basename | cut -d. -f5")
 ```
 
-Now restore 
+Now restore. The backup is an online backup, so the log files embedded in the image (`include logs`)
+must be replayed to make the database consistent. `db2 restore` does **not** extract those logs unless
+`logtarget` is given. Without it the rollforward fails with `SQL1273N ... missing log file`. We extract
+them into an empty directory and point the rollforward at it with `overflow log path`.
 ```bash
-su - db2inst1 "db2 force application all"
-su - db2inst1 "db2 terminate"
-su - db2inst1 "db2 deactivate db bludb"
-su - db2inst1 -c "db2 restore db bludb from $BACKUP_DIR taken at $TIMESTAMP replace existing without prompting"
-su - db2inst1 "db2 rollforward db bludb to end of logs and complete"
+LOG_TARGET=/mnt/backup/restore-logs
+su - db2inst1 -c "rm -rf $LOG_TARGET && mkdir -p $LOG_TARGET"
+su - db2inst1 -c "db2 force application all"
+su - db2inst1 -c "db2 terminate"
+su - db2inst1 -c "db2 deactivate db bludb"
+su - db2inst1 -c "db2 restore db bludb from $BACKUP_DIR taken at $TIMESTAMP  on /mnt/blumeta0/db2/databases dbpath on /mnt/blumeta0/db2/databases logtarget $LOG_TARGET replace existing without prompting"
+su - db2inst1 -c "db2 \"rollforward db bludb to end of logs and complete overflow log path ($LOG_TARGET)\""
+su - db2inst1 -c "rm -rf $LOG_TARGET"
 ```
 
-scale up the manage namespaces 
+> **Already restored without `logtarget`?** If the database is stuck in `ROLL-FORWARD PENDING` with
+> `SQL1273N`, you don't need to restore the data again. Extract only the logs and finish the rollforward:
+> ```bash
+> su - db2inst1 -c "rm -rf $LOG_TARGET && mkdir -p $LOG_TARGET"
+> su - db2inst1 -c "db2 restore db bludb logs from $BACKUP_DIR taken at $TIMESTAMP logtarget $LOG_TARGET"
+> su - db2inst1 -c "db2 \"rollforward db bludb to end of logs and complete overflow log path ($LOG_TARGET)\""
+> ```
+> We use `to end of logs` because `to end of backup` is rejected with `SQL1274N ... the point-in-time
+> must be to the end of logs`. The db2 command is wrapped in an inner `\"...\"` so the shell passes the
+> parentheses of `overflow log path (...)` to db2; otherwise ksh fails with `` syntax error: `(' unexpected ``.
+
+In another terminal, redo this command multiple times to follow up the quantity of data restored.
+```bash
+su - db2inst1 -c "db2 list utilities show detail " 
+```
+
+
+
+scale up the core and manage namespaces, core first, to their original number of replicas
 ```bash
 kubectl get db2ucluster -n db2u -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | while read NAME; do
-  MANAGE=$(echo "$NAME" | sed 's/^mas-\([^-]*\).*/\1/')
-  MANAGE_NS=mas-$MANAGE-manage
-  echo "Scaling up Maximo namespace: $MANAGE_NS"
-  kubectl scale deployment --all -n "$MANAGE_NS" --replicas=1  
+  INSTANCE=$(echo "$NAME" | sed 's/^mas-\([^-]*\).*/\1/')
+  for NS in mas-$INSTANCE-core mas-$INSTANCE-manage; do
+    echo "Scaling up namespace: $NS"
+    while read RESOURCE REPLICAS; do
+      kubectl scale "$RESOURCE" -n "$NS" --replicas="$REPLICAS"
+    done < "$NS-replicas.txt"
+  done
 done
 ```
+
+> **Full DR or cross cluster restore: compare the top objects, do not change them**
+> On the destination cluster Maximo has been reinstalled, and its top objects were generated for this cluster. 
+> Check that they are in the same state as on the source cluster, but do not restore or modify them from the source backup. 
+> This is especially true for the `JdbcCfg` in `mas-<instance>-core`: it carries the DB2u certificate and credentials of the 
+> destination cluster, restoring the source one would break the connection between Manage and DB2u.
+> ```bash
+> kubectl get suite -n mas-${MAS_INSTANCE_ID}-core -o yaml | yq '.items[] | {"kind": .kind, "name": .metadata.name, "spec": .spec}'
+> kubectl get jdbccfg -n mas-${MAS_INSTANCE_ID}-core -o yaml | yq '.items[] | {"kind": .kind, "name": .metadata.name, "spec": .spec}'
+> kubectl get manageworkspace,managedeployment,managebuild -n mas-${MAS_INSTANCE_ID}-manage -o yaml | yq '.items[] | {"kind": .kind, "name": .metadata.name, "spec": .spec}'
+> ```
+> The certificates and credentials are expected to differ, compare the rest (URL, database name, schema, workspace binding...).
+
+## Secrets and configuration impacted by the restore
+
+| Object | Where | Same cluster restore | Cross cluster / full DR restore |
+|---|---|---|---|
+| Database content (BLUDB) | `c-<name>-backup` PVC in `db2u` | restored from the backup image | restored from the backup image |
+| DB2 native encryption keystore (`keystore.p12` / `keystore.sth`) | `c-<name>-meta` PVC in `db2u` | untouched | source key imported next to the destination key |
+| DB2u SSL keystore (`bludb_ssl.kdb`) | `c-<name>-meta` PVC in `db2u` | untouched | untouched, it must match the certificate issued by cert-manager on the destination |
+| `<workspaceid>-manage-encryptionsecret` | `mas-<instance>-manage` | untouched | restored from the source with Kasten |
+| `autoGenerateEncryptionKeys` in ManageWorkspace | `mas-<instance>-manage` | untouched | set to `false` before the scale down |
+| `JdbcCfg` and its credentials secret | `mas-<instance>-core` | untouched | untouched, compare only |
+
+> **The Manage encryption secret is not specific to DB2u.** `<workspaceid>-manage-encryptionsecret` holds the Maximo crypto keys 
+> (`MXE_SECURITY_CRYPTO_KEY`, `MXE_SECURITY_CRYPTOX_KEY`...) that Manage uses to encrypt the columns of type `CRYPTO`/`CRYPTOX` 
+> (stored passwords, endpoint credentials...) before writing them to the database. It must match the restored data whatever the 
+> database is (DB2u, Oracle, SQL Server). With an external database you still restore this secret and set `autoGenerateEncryptionKeys: false`. 
+> It is a different thing from the DB2 native encryption keystore (`keystore.p12`), which only exists with DB2u and encrypts the whole database at rest.
 
 ---
 

@@ -1191,7 +1191,7 @@ actions:
 ### 9. Logical Dump on Temporary PVC (Action Hook)
 
 - **Principle**: Create a temporary PVC inside a BackupAction preHook and write the logical dump to it. Kasten discovers and snapshots the PVC, then the `onSuccess` hook deletes it.
-- **Example**: [Mongoce](https://github.com/kastendevhub/enterprise-blueprint/tree/main/maximo/mongoce)
+- **Example**: [Mongoce](maximo-example/mongoce/)
 - **Pro**: A dump enables granular restore.
 - **Cons**: No incrementality — as the dump grows over time, backup time grows too. Requires a BackupAction preHook; BlueprintBinding cannot be used. See warning above. With Kasten 9.0.11+, use pattern 6.
 - **BlueprintBinding**: No — must use BackupAction preHook.
