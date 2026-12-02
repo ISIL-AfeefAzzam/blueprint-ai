@@ -1,8 +1,8 @@
 # SonarQube (Community, PostgreSQL) — Kasten blueprint, quiesce, no downtime
 
-> **Status: draft. The blueprint has not been run through Kasten yet.** Only the manual
-> workflow in [Manual validation](#manual-validation) was tested. Do not use it for real data
-> before you run the [test procedure](#test-with-kasten) yourself.
+> **Status: draft.** One backup and one in-place restore were run through Kasten and worked
+> (see [Test with Kasten](#test-with-kasten)). The restore after a namespace loss, the restore
+> from an exported restore point, and a second backup after the restore are not tested yet.
 
 ## What it protects
 
@@ -80,18 +80,23 @@ profile for Kanister actions.
 
 ## Test with Kasten
 
-Not done yet. To test:
+Done with the blueprint and the binding in this folder (Kasten `9.0.11`, versions above):
 
-1. Create a policy on the namespace and run it through a RunAction. Never create a Kanister
-   ActionSet by hand.
-2. Check that the `kanister-svc` log shows `CHECKPOINT on ...` and `sync in ...` before the
-   snapshots (`kubectl logs -n kasten-io -l run=kanister-svc`).
-3. Record a fingerprint of the data (number of projects, analyses, issues, users, quality gates).
-4. Delete a project, a user and a quality gate.
-5. Restore from the restore point with a RestoreAction in the application namespace.
-6. Check that the fingerprint is back, that `restorePosthook` ran, and that SonarQube is Ready.
-7. Run a second backup and check that `backupPrehook` ran again.
-8. Delete the namespace and restore from the **exported** restore point.
+| Step | Result |
+|---|---|
+| Apply the blueprint and the binding | Binding status `Success` |
+| Add test data, run a backup | BackupAction `Complete`; `backupPrehook` ran (`checkpointAndSync` phase in the `kanister-svc` log) |
+| Delete the test data, restore in place with a RestoreAction | RestoreAction `Complete`; `restorePosthook` ran (`rebuildSearchIndex` phase) |
+| Check the data | The deleted data was back |
+
+Not tested yet, to do before you rely on it:
+
+1. A second backup after the restore: check that `backupPrehook` runs again.
+2. Delete the namespace and restore from the **exported** restore point.
+3. Measure the reindex time on a larger SonarQube instance.
+
+To repeat the test, create a policy on the namespace and start it with a RunAction. Never create a
+Kanister ActionSet by hand. Follow the hooks with `kubectl logs -n kasten-io -l run=kanister-svc`.
 
 ## Manual validation
 
@@ -104,10 +109,10 @@ hand):
 | Delete a project, a user and a quality gate | Data gone as expected |
 | Restore both PVCs from the snapshots, start PostgreSQL then SonarQube | SonarQube UP 5 s after start; all data back (2 projects, 3 analyses, 4 issues, 2 users, 2 quality gates) |
 
-Limits of this test: the `CHECKPOINT` and `sync` command failed in the test script (a
-`kubectl exec` syntax error), so the snapshots were crash-consistent without a checkpoint. The
-removal of `data/es8` failed the same way, so the **forced reindex was not tested**; only a plain
-restart was. The blueprint commands use the correct syntax, but they have not run yet.
+Limits of this manual test: the `CHECKPOINT` and `sync` command failed in the test script (a
+`kubectl exec` syntax error), so its snapshots were crash-consistent without a checkpoint, and the
+removal of `data/es8` failed the same way. The blueprint commands were then run by Kasten in the
+[Kasten test](#test-with-kasten) above.
 
 ## Clean up
 
