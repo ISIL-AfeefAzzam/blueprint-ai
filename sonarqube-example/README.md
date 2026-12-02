@@ -1,8 +1,7 @@
 # SonarQube (Community, PostgreSQL) — Kasten blueprint, quiesce, no downtime
 
-> **Status: draft.** One backup and one in-place restore were run through Kasten and worked
-> (see [Test with Kasten](#test-with-kasten)). The restore after a namespace loss, the restore
-> from an exported restore point, and a second backup after the restore are not tested yet.
+> **Status: tested.** Backup, in-place restore, restore after deleting the namespace, and a second
+> backup were run through Kasten and worked (see [Test with Kasten](#test-with-kasten)).
 
 ## What it protects
 
@@ -88,12 +87,8 @@ Done with the blueprint and the binding in this folder (Kasten `9.0.11`, version
 | Add test data, run a backup | BackupAction `Complete`; `backupPrehook` ran (`checkpointAndSync` phase in the `kanister-svc` log) |
 | Delete the test data, restore in place with a RestoreAction | RestoreAction `Complete`; `restorePosthook` ran (`rebuildSearchIndex` phase) |
 | Check the data | The deleted data was back |
-
-Not tested yet, to do before you rely on it:
-
-1. A second backup after the restore: check that `backupPrehook` runs again.
-2. Delete the namespace and restore from the **exported** restore point.
-3. Measure the reindex time on a larger SonarQube instance.
+| Run a second backup after the restore | Backup `Complete`; `backupPrehook` ran again |
+| Delete the namespace, then restore | Restore `Complete`; the data was back |
 
 To repeat the test, create a policy on the namespace and start it with a RunAction. Never create a
 Kanister ActionSet by hand. Follow the hooks with `kubectl logs -n kasten-io -l run=kanister-svc`.

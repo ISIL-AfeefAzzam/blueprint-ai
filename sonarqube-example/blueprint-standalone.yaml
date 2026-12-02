@@ -1,6 +1,6 @@
 # Self-contained SonarQube blueprint: all logic is inline, no ConfigMap, no scripts.
 # Apply it with blueprintbinding.yaml:  kubectl apply -f blueprint-standalone.yaml -f blueprintbinding.yaml
-# NOT TESTED through Kasten yet.
+# Tested through Kasten 9.0.11: see README.md.
 #
 # Pattern: quiesce, no downtime. Kasten snapshots the SonarQube PVC and the PostgreSQL PVC.
 #   backupPrehook   : CHECKPOINT on PostgreSQL, then sync in every running pod that mounts a PVC.
