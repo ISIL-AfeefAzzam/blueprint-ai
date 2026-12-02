@@ -1,0 +1,26 @@
+apiVersion: config.kio.kasten.io/v1alpha1
+kind: BlueprintBinding
+metadata:
+  name: sonarqube-blueprint-binding
+  namespace: kasten-io
+spec:
+  blueprintRef:
+    name: sonarqube-blueprint
+    namespace: kasten-io
+  resources:
+    matchAll:
+      - type:
+          operator: In
+          values:
+            - group: apps
+              resource: statefulsets
+      # The SonarQube Helm chart labels its StatefulSet app=sonarqube. The PostgreSQL
+      # StatefulSet has a different label and is not matched.
+      - labels:
+          key: app
+          operator: In
+          values:
+            - sonarqube
+      - annotations:
+          key: kanister.kasten.io/blueprint
+          operator: DoesNotExist

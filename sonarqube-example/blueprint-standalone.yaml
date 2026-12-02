@@ -1,0 +1,91 @@
+# Self-contained SonarQube blueprint: all logic is inline, no ConfigMap, no scripts.
+# Apply it with blueprintbinding.yaml:  kubectl apply -f blueprint-standalone.yaml -f blueprintbinding.yaml
+# NOT TESTED through Kasten yet.
+#
+# Pattern: quiesce, no downtime. Kasten snapshots the SonarQube PVC and the PostgreSQL PVC.
+#   backupPrehook   : CHECKPOINT on PostgreSQL, then sync in every running pod that mounts a PVC.
+#   restorePosthook : delete the search index (data/es8) and restart SonarQube, so that it
+#                     reindexes from the database.
+# Assumptions: one SonarQube StatefulSet labelled app=sonarqube; the database is reached through a
+# Service named in SONAR_JDBC_URL; the policy snapshots every PVC of the namespace.
+apiVersion: cr.kanister.io/v1alpha1
+kind: Blueprint
+metadata:
+  name: sonarqube-blueprint
+  namespace: kasten-io
+actions:
+  backupPrehook:
+    phases:
+      - func: KubeTask
+        name: checkpointAndSync
+        args:
+          namespace: kasten-io
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
+          command:
+            - bash
+            - -c
+            - |
+              set -euo pipefail
+              NS="{{ .StatefulSet.Namespace }}"
+              SONAR_POD="{{ .StatefulSet.Name }}-0"
+
+              # PostgreSQL pod: SONAR_JDBC_URL -> Service name -> Service selector -> pod.
+              URL="$(kubectl exec -n "${NS}" "${SONAR_POD}" -c sonarqube -- printenv SONAR_JDBC_URL 2>/dev/null || true)"
+              HOST="$(printf '%s' "${URL}" | sed -E 's#^jdbc:postgresql://([^:/]+).*#\1#')"
+              SVC="${HOST%%.*}"
+              DB_POD=""
+              if [ -n "${SVC}" ]; then
+                SEL="$(kubectl get svc "${SVC}" -n "${NS}" -o json 2>/dev/null \
+                  | jq -r '.spec.selector // {} | to_entries | map("\(.key)=\(.value)") | join(",")')"
+                if [ -n "${SEL}" ]; then
+                  DB_POD="$(kubectl get pods -n "${NS}" -l "${SEL}" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)"
+                fi
+              fi
+
+              if [ -n "${DB_POD}" ]; then
+                echo "CHECKPOINT on ${NS}/${DB_POD}"
+                kubectl exec -n "${NS}" "${DB_POD}" -- sh -c \
+                  'psql -v ON_ERROR_STOP=1 -U "${POSTGRES_USER:-postgres}" -d "${POSTGRES_DB:-postgres}" -c CHECKPOINT' \
+                  || echo "WARNING: CHECKPOINT failed; the snapshot is crash-consistent only"
+              else
+                echo "WARNING: PostgreSQL is not in ${NS} (external database?). Back it up separately."
+              fi
+
+              # Must be last: Kasten does not freeze the filesystem.
+              flushed=0
+              for pod in $(kubectl get pods -n "${NS}" --field-selector=status.phase=Running \
+                  -o jsonpath='{range .items[*]}{.metadata.name}{" "}{.spec.volumes[*].persistentVolumeClaim.claimName}{"\n"}{end}' \
+                  | awk 'NF>1{print $1}'); do
+                echo "sync in ${NS}/${pod}"
+                kubectl exec -n "${NS}" "${pod}" -- sync
+                flushed=$((flushed+1))
+              done
+              [ "${flushed}" -gt 0 ] || echo "WARNING: no running pod mounts a PVC; nothing was flushed"
+              echo "backupPrehook done"
+
+  restorePosthook:
+    phases:
+      - func: KubeTask
+        name: rebuildSearchIndex
+        args:
+          namespace: kasten-io
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
+          command:
+            - bash
+            - -c
+            - |
+              set -euo pipefail
+              NS="{{ .StatefulSet.Namespace }}"
+              POD="{{ .StatefulSet.Name }}-0"
+
+              # Wait for the container to run, not for Ready: a stale index can block readiness.
+              for i in $(seq 1 120); do
+                kubectl get pod "${POD}" -n "${NS}" -o name --ignore-not-found | grep -q . && break
+                sleep 5
+              done
+              kubectl wait --for=jsonpath='{.status.phase}'=Running "pod/${POD}" -n "${NS}" --timeout=600s
+
+              kubectl exec -n "${NS}" "${POD}" -c sonarqube -- sh -c 'rm -rf /opt/sonarqube/data/es8 && sync'
+              kubectl delete pod "${POD}" -n "${NS}" --wait=true
+              kubectl wait --for=condition=Ready "pod/${POD}" -n "${NS}" --timeout=900s
+              echo "restorePosthook done: SonarQube restarted and reindexed from the database"
