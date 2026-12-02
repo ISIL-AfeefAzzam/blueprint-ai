@@ -1,0 +1,99 @@
+apiVersion: cr.kanister.io/v1alpha1
+kind: Blueprint
+metadata:
+  name: weaviate-stop-start
+  namespace: kasten-io
+# Pattern 2 (quiesce) for a Weaviate StatefulSet (Helm chart), one or several nodes.
+# Each node keeps all its state on its own PVC (/var/lib/weaviate): LSM stores, HNSW
+# vector index and commit logs, Raft schema.
+#
+# Weaviate has no public command that flushes its memtables and pauses its background
+# rewrites (compaction, HNSW condensing) while it runs; a clean shutdown does both. So the
+# blueprint stops every node:
+#
+#   backupPrehook   start a watchdog Job, scale the StatefulSet to 0, wait until every
+#                   pod is gone (Kasten snapshots the PVCs of a stopped Weaviate)
+#   backupPosthook  scale it back to the saved replica count, wait until every node is
+#                   HEALTHY, delete the watchdog
+#   restorePosthook same as backupPosthook, then wait until every shard is loaded and
+#                   READY, and print the object count of each collection
+#
+# The replica count is saved in the annotation blueprint-ai/weaviate-replicas.
+# The scripts are in the ConfigMap weaviate-scripts (built from scripts/).
+actions:
+  backupPrehook:
+    phases:
+      - func: KubeTask
+        name: stopWeaviate
+        args:
+          namespace: kasten-io
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
+          podOverride:
+            volumes:
+              - name: scripts
+                configMap: {name: weaviate-scripts, defaultMode: 0755}
+            containers:
+              - name: container
+                volumeMounts:
+                  - {name: scripts, mountPath: /scripts}
+          command:
+            - bash
+            - -c
+            - /scripts/stop.sh "{{ .StatefulSet.Namespace }}" "{{ .StatefulSet.Name }}"
+
+  backupPosthook:
+    phases:
+      - func: KubeTask
+        name: startWeaviate
+        args:
+          namespace: kasten-io
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
+          podOverride:
+            volumes:
+              - name: scripts
+                configMap: {name: weaviate-scripts, defaultMode: 0755}
+            containers:
+              - name: container
+                volumeMounts:
+                  - {name: scripts, mountPath: /scripts}
+          command:
+            - bash
+            - -c
+            - /scripts/start.sh "{{ .StatefulSet.Namespace }}" "{{ .StatefulSet.Name }}"
+
+  restorePosthook:
+    phases:
+      - func: KubeTask
+        name: startWeaviate
+        args:
+          namespace: kasten-io
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
+          podOverride:
+            volumes:
+              - name: scripts
+                configMap: {name: weaviate-scripts, defaultMode: 0755}
+            containers:
+              - name: container
+                volumeMounts:
+                  - {name: scripts, mountPath: /scripts}
+          command:
+            - bash
+            - -c
+            - /scripts/start.sh "{{ .StatefulSet.Namespace }}" "{{ .StatefulSet.Name }}"
+      - func: KubeTask
+        name: checkWeaviateRestored
+        args:
+          namespace: kasten-io
+          image: ghcr.io/kastenhq/blueprint-ai/kasten-tools:9.0.11
+          podOverride:
+            volumes:
+              - name: scripts
+                configMap: {name: weaviate-scripts, defaultMode: 0755}
+            containers:
+              - name: container
+                volumeMounts:
+                  - {name: scripts, mountPath: /scripts}
+          command:
+            - bash
+            - -c
+            - /scripts/check-restore.sh "{{ .StatefulSet.Namespace }}" "{{ .StatefulSet.Name }}"

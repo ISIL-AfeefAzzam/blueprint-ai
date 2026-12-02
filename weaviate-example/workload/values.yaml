@@ -1,0 +1,19 @@
+# Helm values for the test deployment: chart weaviate/weaviate 17.9.0 (Weaviate 1.41.0),
+# 3 nodes, no vectorizer module (clients send their own vectors).
+#   helm install weaviate weaviate/weaviate --version 17.9.0 -n weaviate-test \
+#     --create-namespace -f values.yaml
+replicas: 3
+storage:
+  size: 10Gi
+  storageClassName: ebs-sc
+resources:
+  requests: {cpu: 500m, memory: 2Gi}
+  limits: {cpu: "2", memory: 4Gi}
+env:
+  # Keep the memory limit of the container and the Go runtime limit together.
+  GOMEMLIMIT: 3500MiB
+# The chart default is LoadBalancer for both services: keep the test database private.
+service:
+  type: ClusterIP
+grpcService:
+  type: ClusterIP

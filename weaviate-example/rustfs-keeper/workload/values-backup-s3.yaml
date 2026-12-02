@@ -1,0 +1,16 @@
+# Second values file for the rustfs-keeper blueprint: enables the backup-s3 module and
+# points it at the keeper in the same namespace.
+#   helm install weaviate weaviate/weaviate --version 17.9.0 -n weaviate-keeper-test \
+#     -f ../../workload/values.yaml -f values-backup-s3.yaml
+backups:
+  s3:
+    enabled: true
+    envconfig:
+      BACKUP_S3_BUCKET: weaviate-backups
+      # Short name: it also works after a restore into another namespace.
+      BACKUP_S3_ENDPOINT: weaviate-backup-keeper:9000
+      BACKUP_S3_USE_SSL: "false"
+      AWS_REGION: us-east-1
+    envSecrets:
+      AWS_ACCESS_KEY_ID: weaviate-backup-s3
+      AWS_SECRET_ACCESS_KEY: weaviate-backup-s3

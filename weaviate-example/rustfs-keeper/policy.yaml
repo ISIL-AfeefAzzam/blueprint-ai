@@ -1,0 +1,36 @@
+# On-demand Kasten policy for the keeper test namespace: snapshot, then export.
+# The Weaviate data PVCs are excluded: Weaviate gets its data back from the native
+# backup on the keeper. Only the keeper PVC is snapshotted.
+apiVersion: config.kio.kasten.io/v1alpha1
+kind: Policy
+metadata:
+  name: weaviate-rustfs-keeper-backup
+  namespace: kasten-io
+spec:
+  comment: Weaviate native backup to a RustFS keeper (pattern 5) - on-demand backup and export
+  frequency: '@onDemand'
+  selector:
+    matchExpressions:
+      - key: k10.kasten.io/appNamespace
+        operator: In
+        values: [weaviate-keeper-test]
+  actions:
+    - action: backup
+      backupParameters:
+        profile:
+          name: weaviate-rustfs-keeper     # replace with your Location profile
+          namespace: kasten-io
+        filters:
+          excludeResources:
+            # The data PVCs of the Weaviate chart (volumeClaimTemplate labels).
+            - group: ""
+              resource: persistentvolumeclaims
+              matchLabels:
+                app.kubernetes.io/name: weaviate
+    - action: export
+      exportParameters:
+        profile:
+          name: weaviate-rustfs-keeper     # replace with your Location profile
+          namespace: kasten-io
+        exportData:
+          enabled: true

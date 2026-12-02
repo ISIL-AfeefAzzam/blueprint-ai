@@ -1,0 +1,21 @@
+# gp3 class of the AWS EBS CSI driver, and the VolumeSnapshotClass Kasten uses with it.
+# Replace both with the CSI classes of your cluster.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: ebs-sc
+provisioner: ebs.csi.aws.com
+parameters:
+  type: gp3
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
+reclaimPolicy: Delete
+---
+apiVersion: snapshot.storage.k8s.io/v1
+kind: VolumeSnapshotClass
+metadata:
+  name: ebs-vsc
+  annotations:
+    k10.kasten.io/is-snapshot-class: "true"
+driver: ebs.csi.aws.com
+deletionPolicy: Delete

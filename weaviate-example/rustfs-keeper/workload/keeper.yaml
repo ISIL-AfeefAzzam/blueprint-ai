@@ -1,0 +1,121 @@
+# S3 keeper for the Weaviate native backups (pattern 5): RustFS, an S3-compatible
+# server, with a permanent PVC. Weaviate (module backup-s3) writes its backups here and
+# Kasten snapshots this PVC only.
+#
+# The Deployment carries:
+#   label      blueprint-ai/weaviate-keeper=true        -> the BlueprintBinding selects it
+#   annotation blueprint-ai/weaviate-statefulset=<name> -> the Weaviate StatefulSet it serves
+# The PVC carries blueprint-ai/weaviate-keeper-data=true -> the policy and the sync use it.
+#
+# Change the credentials before you use this anywhere else than a test cluster.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: weaviate-backup-s3
+  namespace: weaviate-keeper-test
+type: Opaque
+stringData:
+  AWS_ACCESS_KEY_ID: weaviate
+  AWS_SECRET_ACCESS_KEY: change-me-weaviate-backup
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: weaviate-backup-keeper
+  namespace: weaviate-keeper-test
+  labels:
+    blueprint-ai/weaviate-keeper-data: "true"
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: ebs-sc
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: weaviate-backup-keeper
+  namespace: weaviate-keeper-test
+  labels:
+    app: weaviate-backup-keeper
+    blueprint-ai/weaviate-keeper: "true"
+  annotations:
+    blueprint-ai/weaviate-statefulset: weaviate
+spec:
+  replicas: 1
+  # RWO PVC: the old pod must release the volume before the new one starts.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: weaviate-backup-keeper
+  template:
+    metadata:
+      labels:
+        app: weaviate-backup-keeper
+    spec:
+      # RustFS runs as uid/gid 10001: fsGroup makes the PVC writable for it.
+      securityContext:
+        fsGroup: 10001
+      containers:
+        - name: rustfs
+          image: rustfs/rustfs:1.0.7
+          args: [/data]
+          env:
+            - {name: RUSTFS_ADDRESS, value: "0.0.0.0:9000"}
+            - {name: RUSTFS_CONSOLE_ENABLE, value: "false"}
+            - name: RUSTFS_ACCESS_KEY
+              valueFrom: {secretKeyRef: {name: weaviate-backup-s3, key: AWS_ACCESS_KEY_ID}}
+            - name: RUSTFS_SECRET_KEY
+              valueFrom: {secretKeyRef: {name: weaviate-backup-s3, key: AWS_SECRET_ACCESS_KEY}}
+          ports:
+            - {containerPort: 9000, name: api}
+          volumeMounts:
+            - {name: data, mountPath: /data}
+          readinessProbe:
+            httpGet: {path: /health/ready, port: 9000}
+            initialDelaySeconds: 5
+            periodSeconds: 5
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: weaviate-backup-keeper
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: weaviate-backup-keeper
+  namespace: weaviate-keeper-test
+spec:
+  selector:
+    app: weaviate-backup-keeper
+  ports:
+    - {name: api, port: 9000, targetPort: 9000}
+---
+# Creates the bucket once. Weaviate checks at start that it can write to the bucket,
+# so run this before you install Weaviate.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: weaviate-backup-bucket
+  namespace: weaviate-keeper-test
+spec:
+  backoffLimit: 10
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: mb
+          image: rustfs/rustfs:1.0.7
+          envFrom: [{secretRef: {name: weaviate-backup-s3}}]
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              CODE=$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+                --aws-sigv4 "aws:amz:us-east-1:s3" --user "$AWS_ACCESS_KEY_ID:$AWS_SECRET_ACCESS_KEY" \
+                http://weaviate-backup-keeper:9000/weaviate-backups)
+              echo "PUT bucket: HTTP $CODE"
+              [ "$CODE" = 200 ] || [ "$CODE" = 409 ]

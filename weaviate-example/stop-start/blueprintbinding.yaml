@@ -1,0 +1,29 @@
+# Binds the weaviate-stop-start blueprint to every StatefulSet labelled
+# blueprint-ai/weaviate-stop-start=true, in any namespace. The label is an explicit
+# opt-in: this blueprint stops what it is bound to, so it must never match a
+# StatefulSet by accident. DoesNotExist lets one StatefulSet use another blueprint
+# through the kanister.kasten.io/blueprint annotation.
+apiVersion: config.kio.kasten.io/v1alpha1
+kind: BlueprintBinding
+metadata:
+  name: weaviate-stop-start-binding
+  namespace: kasten-io
+spec:
+  blueprintRef:
+    name: weaviate-stop-start
+    namespace: kasten-io
+  resources:
+    matchAll:
+      - type:
+          operator: In
+          values:
+            - group: apps
+              resource: statefulsets
+      - labels:
+          key: blueprint-ai/weaviate-stop-start
+          operator: In
+          values:
+            - "true"
+      - annotations:
+          key: kanister.kasten.io/blueprint
+          operator: DoesNotExist

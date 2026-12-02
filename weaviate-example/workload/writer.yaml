@@ -1,0 +1,19 @@
+# Load generator for Steps 3 and 5. Inserts Stress objects with seq 1, 2, 3, ... in
+# batches of 50 and prints "ACK <n>" once Weaviate acknowledged every seq up to n.
+# A copy is consistent if it holds seq 1..N with no gap and N >= the last ACK printed
+# before the snapshot. Restarts after the highest seq already stored.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: wv-writer
+  labels: {app: wv-writer}
+spec:
+  restartPolicy: Always
+  containers:
+    - name: writer
+      image: python:3.12-slim
+      command: [python3, -u, /tool/wv.py, "http://weaviate", write]
+      volumeMounts: [{name: tool, mountPath: /tool}]
+  volumes:
+    - name: tool
+      configMap: {name: wv-tool}
